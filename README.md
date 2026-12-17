@@ -12,7 +12,7 @@
                                               每轮覆盖 stage2/latest.pt
 ```
 
-完整运行包包含阶段一终点和阶段二第 30 轮模型。Git 仓库只跟踪源码、测试和文档。实验结果、误差和限制见 [课程设计报告](REPORT19.md)。
+训练权重与日志仅保存在本地。Git 仓库只跟踪源码、测试和文档。实验结果、误差和限制见 [课程设计报告](REPORT19.md)。
 
 ## 1. 快速运行
 
@@ -25,8 +25,8 @@ python3 -m pip install numpy torch
 make -B
 make test
 # 仅从 Git 克隆且没有模型时，先运行以下两个命令
-# python3 -B learn19.py stage1
-# python3 -B learn19.py stage2 --rounds 30
+python3 -B learn19.py stage1
+python3 -B learn19.py stage2 --rounds 30
 make serve
 ```
 
@@ -42,18 +42,15 @@ make serve
 | `training/selfplay.py` | 按网络分组并行推理、落子探索、双方标签生成、换色评估 |
 | `training/replay.py` | 近期对局的压缩、解压和无放回抽样 |
 | `training/optimization.py` | 棋盘对称变换、梯度累积、损失函数、目差头及 EMA 更新 |
-| `assess_score.py` | 用独立开局检查终局目差预测误差 |
-| `diagnose19.py` | 在相同局面上比较搜索覆盖范围与提子行为 |
 | `server.py`、`web19.py`、`index.html` | 本地 HTTP 服务、棋谱回放和推理接口、网页棋盘 |
 | `checks19.py`、`test_app.py` | 棋规、搜索、训练状态恢复与 HTTP 接口测试 |
 | `Makefile` | 构建、测试、启动网页、评估、清理编译产物 |
 | `stage1/base.pt` | 阶段一终点，包含训练完成的网络与优化器 |
 | `stage2/latest.pt` | 当前网络、EMA、目差头、两个参数组的 AdamW 状态、回放池、轮数和配置 |
-| `stage2/*.log` | 本次训练、换色对局、目差验证和固定局面诊断记录 |
 
 ## 3. 训练和续训
 
-### 从运行包的阶段一终点重跑阶段二
+### 从本地的阶段一终点重跑阶段二
 
 ```bash
 python3 -B learn19.py stage2 --base stage1/base.pt --out runs/repeat/stage2 --rounds 30 --device cpu
@@ -79,13 +76,13 @@ python3 -B server.py --run19 runs/new/stage2
 ### 从中断处恢复，或延长同一次训练
 
 ```bash
-# 在随附的第 30 轮之后再训练 4 轮
+# 在本地已有的第 30 轮之后再训练 4 轮
 python3 -B learn19.py stage2 --resume --rounds 34
 # 恢复自定义目录下中断的 30 轮任务
 python3 -B learn19.py stage2 --base stage1/base.pt --out runs/repeat/stage2 --resume --rounds 30
 ```
 
-`--rounds` 是目标总轮数。每轮结束先写临时文件，再原子替换检查点。恢复时检查阶段、训练参数和阶段一文件的 SHA-256。可以改变设备、线程数和目标总轮数。需要改变其他超参数时使用新输出目录。随附的阶段一文件来自早期格式，可作为 `--base` 读取，缺少同阶段恢复所需的配置。新命令生成的阶段一文件支持 `stage1 --resume`。不同设备与软件环境可能产生不同棋谱。
+`--rounds` 是目标总轮数。每轮结束先写临时文件，再原子替换检查点。恢复时检查阶段、训练参数和阶段一文件的 SHA-256。可以改变设备、线程数和目标总轮数。需要改变其他超参数时使用新输出目录。本地已有的阶段一文件来自早期格式，可作为 `--base` 读取，缺少同阶段恢复所需的配置。新命令生成的阶段一文件支持 `stage1 --resume`。不同设备与软件环境可能产生不同棋谱。
 
 ## 4. 每轮训练如何工作
 
@@ -110,34 +107,18 @@ python3 -B learn19.py stage2 --base stage1/base.pt --out runs/repeat/stage2 --re
 6. **联合损失**。阶段二使用策略交叉熵 + 胜负均方误差 + 0.2 × Smooth L1(目差预测, m/100) − 0.06 × 策略熵。熵只统计合法非眼位棋点。阶段二固定 BatchNorm 运行统计量。目差头通过共享特征参与训练，搜索和网页直接使用策略与价值。
 7. **延迟对手**。同一轮 16 盘对手固定，当前网络各执黑白 8 盘。轮末更新 EMA 为 0.9 × 旧 EMA + 0.1 × 当前网络，保存最近 4 轮原始样本。没有候选池、胜率晋级或最优模型回滚。
 
-## 5. 评估和日志
+## 5. 基本对局
 
 ```bash
 make evaluate
-# 也可以单独运行
-python3 -B learn19.py eval --device cpu --seed 73
-python3 -B learn19.py eval --device cpu --seed 2026
-python3 -B assess_score.py
-python3 -B diagnose19.py stage2/latest.pt
-# 额外检查棋色与贴目，按相同终局重新计分
-python3 -B diagnose19.py --color stage2/latest.pt
-# 运行包保留第 14 轮模型，仅供直接对照
-for seed in 73 2026; do
-  python3 -B learn19.py eval --device cpu --against runs/reference/round14.pt --seed "$seed"
-done
+# 也可指定双方模型、开局数量及每手模拟次数
+python3 -B learn19.py eval --model stage2/latest.pt --against stage1/base.pt --pairs 16 --sims 16 --seed 73
 ```
 
-每个种子生成 16 个随机四手开局，同一开局交换黑白，共 32 盘。双方每手均模拟 16 次。评估读取阶段二当前网络和阶段一固定网络，不写入检查点。`make evaluate DEVICE=cuda` 可让换色对局使用 GPU，诊断脚本固定使用 CPU。
+每组生成一个随机四手开局，双方交换棋色各下一盘。默认共 32 盘，输出执黑、执白和总体胜率及平均净胜目。`make evaluate DEVICE=cuda` 使用 GPU。对局不修改模型。
 
-- `samples` 等于 `black + white`，只计本轮新局面。`replay` 为额外使用的旧局面数。`pool_rounds` 为保存的历史窗口长度。
-- `win_labels` 统计赢家视角样本比例。由于双方都入池，该值通常接近一半。`vs_ema` 是当轮更新前对动态对手的胜率，固定基线胜率见 `eval`。
-- `visited` 表示每手搜索访问的不同动作数均值。`single` 是全部模拟集中到一个动作的局面比例。`capped` 统计达到 722 手上限的对局。
-- `score_mae` 是优化过程中混合样本的平均绝对误差，单位为目。独立棋局误差看 `score-validation.log`。
+## 6. 规则和维护
 
-## 6. 规则边界与维护
+采用面积计分、白贴 7.5 目、简单劫和禁止自杀规则。连续两次停手或达到 722 手结束。未实现全局同形再现判定和终局死子协商。
 
-`.gitignore` 排除训练目录、权重、日志、二进制构建产物和本地环境。运行包中的 `stage2/*.log` 是当次实验快照，`make evaluate` 将复测结果输出到终端。
-
-使用简单劫、禁止自杀、白贴 7.5 目和面积计分。连续两次停手或达到 722 手结束。搜索会过滤疑似眼位，并在前 400 手限制主动停手。人类可随时停手。未实现全局同形再现判定或终局死子协商，未提净的死子会影响计分。
-
-`make clean` 只删除共享库、构建临时文件及 Python 字节码缓存，保留模型和日志。跨机器复制后运行 `make -B`，因为共享库默认针对本机 CPU 编译。只需要运行网页时也必须先构建该库。
+训练日志写入输出目录的 `train.log`。模型、日志和编译产物由 `.gitignore` 排除。`make clean` 清理共享库和 Python 缓存，保留权重和日志。

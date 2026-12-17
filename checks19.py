@@ -13,7 +13,6 @@ from training.optimization import ema_step, epoch_groups, move_entropy, optimize
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import choose_move, play
 from web19 import NeuralGame
-from diagnose19 import color_report
 
 torch.set_num_threads(2)
 
@@ -66,21 +65,6 @@ class Rules(unittest.TestCase):
         self.assertTrue(b.child(P).over)
 
 
-class ColorDiagnostics(unittest.TestCase):
-    @patch("diagnose19.play")
-    def test_count_unique_openings_and_strict_flips(self, mock_play):
-        # Zero-komi ties (-7.5) must not count as a change of winner.
-        scores = np.array([-7.5, 7.5, -0.5, 0.5, 1.5, -1.5, -8.5, 8.5] * 4)
-        mock_play.return_value = [], scores, 0
-        with patch("builtins.print") as output:
-            color_report("model", object())
-        self.assertEqual(output.call_args.args[:7],
-                         ("model", "black_wins", 8, "of", 32, "komi_flips", 8))
-        scores[0] = 7.5
-        with self.assertRaises(RuntimeError):
-            color_report("model", object())
-
-
 class Neural(unittest.TestCase):
     def test_two_sided_labels(self):
         # Force two passes. Both sides of each game must appear, even on a loss.
@@ -92,7 +76,7 @@ class Neural(unittest.TestCase):
         self.assertEqual([z for _, _, z, _ in data], [-1, 1, -1, 1])
         self.assertEqual([int(x[4, 0, 0]) for x, _, _, _ in data], [1, 0, 1, 0])
 
-    def test_margin_and_komi(self):
+    def test_replay_preserves_targets(self):
         visits = np.zeros(P+1)
         visits[P] = 1
         with patch("training.selfplay.search", return_value=[(visits,)*4]):

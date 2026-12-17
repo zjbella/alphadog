@@ -14,10 +14,7 @@ serve: rules19.so
 	$(PYTHON) -B server.py
 
 evaluate: rules19.so
-	$(PYTHON) -B learn19.py eval --device $(DEVICE) --seed 73
-	$(PYTHON) -B learn19.py eval --device $(DEVICE) --seed 2026
-	$(PYTHON) -B assess_score.py
-	$(PYTHON) -B diagnose19.py stage2/latest.pt
+	$(PYTHON) -B learn19.py eval --device $(DEVICE)
 
 clean:
 	rm -f rules19.so rules19.so.tmp

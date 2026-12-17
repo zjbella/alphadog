@@ -27,10 +27,9 @@ htmlcov/
 *.log
 *.npz
 
-# Distribution files and local Git metadata
+# Distribution files
 /*.zip
 /*.bundle
-/.git-local/
 
 # Editor settings and local secrets
 .idea/
