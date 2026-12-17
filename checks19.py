@@ -1,0 +1,281 @@
+import tempfile
+from argparse import Namespace
+from unittest.mock import patch
+import unittest
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from az19 import Board, Net, Node, backup, search, best_action, P, LIMIT
+from learn19 import arguments, initialize, load, load_net, save, train
+from training.optimization import ema_step, epoch_groups, move_entropy, optimize, score_head
+from training.replay import pack_round, unpack_round, with_replay
+from training.selfplay import choose_move, play
+from web19 import NeuralGame
+from diagnose19 import color_report
+
+torch.set_num_threads(2)
+
+
+class Rules(unittest.TestCase):
+    def test_capture(self):
+        b = Board.start().child(1).child(0)
+        self.assertEqual(b.features()[7].flat[19], 1)
+        b = b.child(19)
+        self.assertEqual(b.cells[0], 0)
+        with self.assertRaises(ValueError):
+            b.child(0)
+        for a in (-1, 1, 362):
+            with self.assertRaises(ValueError):
+                b.child(a)
+
+    def test_ko(self):
+        b = Board.start()
+        for a in (1, 19, 39):
+            b.cells[a] = 1
+        for a in (20, 2, 22, 40):
+            b.cells[a] = -1
+        b = b.child(21)
+        self.assertEqual(b.ko, 20)
+        with self.assertRaises(ValueError):
+            b.child(20)
+        b = b.child(360).child(359).child(20)
+        self.assertEqual(b.ko, 21)
+        self.assertEqual(b.cells[21], 0)
+
+    def test_area_labels(self):
+        empty = Board.start()
+        self.assertTrue((empty.ownership() == 0).all())
+        b = empty.child(1).child(360).child(19)
+        self.assertEqual(b.ownership()[0, 0], 1)
+        self.assertEqual(b.ownership()[0, 2], 0)
+        self.assertEqual(b.ownership()[-1, -1], -1)
+        self.assertEqual(b.score(), int(b.ownership().sum())-7.5)
+
+    def test_end(self):
+        b = Board.start()
+        self.assertEqual(b.score(), -7.5)
+        b = b.child(1).child(360).child(19)
+        self.assertEqual(b.score(), -5.5)
+        end = b.child(P).child(P)
+        self.assertTrue(end.over)
+        with self.assertRaises(ValueError):
+            end.child(3)
+        b.ply = LIMIT-1
+        self.assertTrue(b.child(P).over)
+
+
+class ColorDiagnostics(unittest.TestCase):
+    @patch("diagnose19.play")
+    def test_count_unique_openings_and_strict_flips(self, mock_play):
+        # Zero-komi ties (-7.5) must not count as a change of winner.
+        scores = np.array([-7.5, 7.5, -0.5, 0.5, 1.5, -1.5, -8.5, 8.5] * 4)
+        mock_play.return_value = [], scores, 0
+        with patch("builtins.print") as output:
+            color_report("model", object())
+        self.assertEqual(output.call_args.args[:7],
+                         ("model", "black_wins", 8, "of", 32, "komi_flips", 8))
+        scores[0] = 7.5
+        with self.assertRaises(RuntimeError):
+            color_report("model", object())
+
+
+class Neural(unittest.TestCase):
+    def test_two_sided_labels(self):
+        # Force two passes. Both sides of each game must appear, even on a loss.
+        visits = np.zeros(P+1)
+        visits[P] = 1
+        result = (visits, visits, visits, visits)
+        with patch("training.selfplay.search", side_effect=lambda boards, *args: [result]*len(boards)):
+            data, _, _ = play(object(), object(), 2, 1, np.random.default_rng(123))
+        self.assertEqual([z for _, _, z, _ in data], [-1, 1, -1, 1])
+        self.assertEqual([int(x[4, 0, 0]) for x, _, _, _ in data], [1, 0, 1, 0])
+
+    def test_margin_and_komi(self):
+        visits = np.zeros(P+1)
+        visits[P] = 1
+        with patch("training.selfplay.search", return_value=[(visits,)*4]):
+            data, _, _ = play(object(), None, 1, 1, np.random.default_rng(1))
+        self.assertEqual([(z, s) for _, _, z, s in data], [(-1., -7.5), (1., 7.5)])
+        restored = unpack_round(pack_round(data))
+        for row, loaded in zip(data, restored):
+            for actual, expected in zip(loaded, row):
+                np.testing.assert_array_equal(actual, expected)
+
+    def test_replay_window(self):
+        history = []
+        for step in range(6):
+            new = [(step, i) for i in range(36)]
+            mixed = with_replay(new, history, 4, np.random.default_rng(42))
+            self.assertEqual([d[0][0] for d in history], list(range(max(0, step-3), step+1)))
+            self.assertEqual(mixed[:36], new)
+            self.assertEqual(len(set(mixed)), 48 if step else 36)
+            self.assertTrue(all(step-3 <= t < step for t, _ in mixed[36:]))
+
+    def test_epoch_coverage(self):
+        for n in (1, 35, 36, 37, 7773):
+            groups = epoch_groups(n, 36, np.random.default_rng(42))
+            self.assertEqual(len(groups), min(n, 36))
+            np.testing.assert_array_equal(np.sort(np.concatenate(groups)), np.arange(n))
+            sizes = list(map(len, groups))
+            self.assertLessEqual(max(sizes)-min(sizes), 1)
+
+    def test_both_sides_reach_gradient_batches(self):
+        # Marker plane stays constant under all eight augmentations.
+        net = Net(8, 1)
+        opt = torch.optim.AdamW(net.parameters())
+        data = []
+        for i in range(17):
+            x = Board.start().features()
+            x[0, :, :] = i
+            x[4, :, :] = 1-i%2
+            data.append((x, np.full(P+1, 1/(P+1)), 1. if i%2 else -1., 7.5 if i%2 else -7.5))
+        seen = []
+        def record(module, inputs):
+            seen.extend(inputs[0][:, 0, 0, 0].int().tolist())
+        hook = net.register_forward_pre_hook(record)
+        head = score_head(8)
+        opt.add_param_group(dict(params=head.parameters()))
+        args = Namespace(batch=2, updates=3, entropy=.06, score_weight=.2)
+        optimize(net, opt, data, args, np.random.default_rng(0), head)
+        hook.remove()
+        self.assertEqual(sorted(seen), list(range(17)))
+        self.assertEqual(int(opt.state[net.policy.weight]["step"]), 3)
+
+    def test_value_bias_does_not_block_unvisited(self):
+        root = Node(Board.start())
+        logits = np.full(P+1, -100., dtype=np.float32)
+        logits[0:2] = [np.log(.55), np.log(.45)]
+        root.expand(root.board.features(), logits, 0., False, None, -.95)
+        a, _ = root.select()
+        self.assertEqual(a, 0)
+        backup([(root, a)], -.95)
+        self.assertEqual(root.select()[0], 1)
+
+    def test_exploration(self):
+        rng = np.random.default_rng(9)
+        n = np.zeros(P+1)
+        n[8], n[14] = 15, 1
+        def choose(ply, training, epsilon):
+            return choose_move(ply, n/16, n, n/16, rng, training, epsilon)
+        self.assertEqual(choose(140, True, 1), 14)
+        self.assertEqual(choose(140, True, 0), 8)
+        self.assertEqual(choose(140, False, 1), 8)
+        self.assertEqual(choose(300, True, 1), 8)
+        b = Board.start()
+        net = Net(8, 1)
+        # Temperature must never change an evaluation search.
+        x = search([b], net, 16, rng, temperature=1.)
+        y = search([b], net, 16, rng, temperature=3.)
+        np.testing.assert_array_equal(x[0][2], y[0][2])
+        np.testing.assert_array_equal(x[0][3], y[0][3])
+
+    def test_entropy(self):
+        x = torch.zeros(2, 11, 19, 19)
+        x[0, 6, 0, :3] = 1
+        x[0, 9, 0, 2] = 1
+        logits = torch.zeros(2, P+1, requires_grad=True)
+        self.assertAlmostEqual(move_entropy(logits, x).item(), np.log(2)/2, places=6)
+        with torch.no_grad():
+            logits[0, 0] = 2
+        (-move_entropy(logits, x)).backward()
+        self.assertTrue(torch.isfinite(logits.grad).all())
+        self.assertGreater(logits.grad[0, 0], 0)
+        self.assertEqual(logits.grad[0, 2:].abs().sum().item(), 0)
+        self.assertEqual(logits.grad[1].abs().sum().item(), 0)
+
+    def test_search(self):
+        net = Net(8, 1)
+        a = Board.start().child(180)
+        b = Board.start().child(P)
+        results = search([a, b], net, 8, np.random.default_rng(4))
+        pi, w, n, p = results[0]
+        self.assertEqual(n.sum(), 8)
+        self.assertEqual(pi[180], 0)
+        self.assertEqual(pi.sum(), 1)
+        self.assertTrue((np.abs(w) <= n).all())
+        self.assertEqual(results[1][0][P], 1)
+        self.assertEqual(results[1][1][P], 8)
+        self.assertEqual(best_action(np.array([1, 1, 0]), np.array([.1, .2, .7])), 1)
+
+    def test_ema_and_ui(self):
+        live, ema = Net(8, 1), Net(8, 1)
+        with torch.no_grad():
+            live.policy.weight.fill_(1.)
+            ema.policy.weight.zero_()
+        ema_step(ema, live, .9)
+        self.assertAlmostEqual(ema.policy.weight.mean().item(), .1, places=6)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d)/"base.pt"
+            save(path, live)
+            self.assertFalse(load_net(path, "cpu").training)
+            game = NeuralGame(path.parent)
+            res = game(dict(moves=[180], sims=6))
+            self.assertEqual(len(res["board"]), P)
+            self.assertEqual(len(res["moves"]), 2)
+            self.assertEqual(res["board"][180], "B")
+            self.assertTrue(game(dict(moves=[P], sims=6))["over"])
+            with self.assertRaises(ValueError):
+                game(dict(moves=[1, 1]))
+
+
+class Training(unittest.TestCase):
+    @patch("learn19.play")
+    def test_transition_and_resume(self, simulated):
+        from contextlib import redirect_stdout
+        from io import StringIO
+
+        b = Board.start()
+        samples = []
+        for i in range(8):
+            pi = np.zeros(P+1, dtype=np.float32)
+            pi[i] = 1.
+            samples.append((b.features(), pi, b.turn, 4.5*b.turn))
+            b = b.child(i)
+        simulated.return_value = samples, np.array([4.5, -4.5]), 0
+        with tempfile.TemporaryDirectory() as root, redirect_stdout(StringIO()):
+            def config(stage, folder, rounds, *flags):
+                return arguments([stage, "--device", "cpu", "--games", "2",
+                                  "--batch", "3", "--updates", "2", "--rounds", str(rounds),
+                                  "--out", str(Path(root)/folder), *flags])
+
+            cpu = torch.device("cpu")
+            first = config("stage1", "base", 1, "--channels", "8")
+            train(first, cpu)
+            path = first.out/"base.pt"
+            base = load(path)
+
+            def second(folder, rounds, *flags):
+                return config("stage2", folder, rounds, "--base", str(path), *flags)
+
+            args = second("whole", 5)
+            _, _, net, opt, ema, head, ck = initialize(args, cpu)
+            self.assertIsNone(ck)
+            torch.testing.assert_close(net.state_dict(), base["net"])
+            torch.testing.assert_close(ema.state_dict(), base["net"])
+            self.assertFalse(any(p.requires_grad for p in ema.parameters()))
+            torch.testing.assert_close(opt.state_dict()["state"], base["optimizer"]["state"])
+            self.assertEqual([g["lr"] for g in opt.param_groups], [args.lr, args.score_lr])
+            self.assertTrue(all(p not in opt.state for p in head.parameters()))
+
+            torch.manual_seed(42)
+            train(args, cpu)
+            torch.manual_seed(42)
+            train(second("split", 2), cpu)
+            train(second("split", 5, "--resume"), cpu)
+            full = load(args.out/"latest.pt")
+            restored = load(Path(root)/"split/latest.pt")
+            for key in ("net", "ema", "score_head", "optimizer"):
+                torch.testing.assert_close(full[key], restored[key], rtol=0, atol=0)
+            self.assertEqual(restored["step"], 5)
+            self.assertEqual(restored["replay"], full["replay"])
+            self.assertEqual(len(restored["replay"]), 4)
+            with self.assertRaises(FileExistsError):
+                initialize(args, cpu)
+            with self.assertRaises(ValueError):
+                initialize(second("split", 6, "--resume", "--sims", "8"), cpu)
+
+
+if __name__ == "__main__":
+    unittest.main()

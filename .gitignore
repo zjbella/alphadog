@@ -1,0 +1,41 @@
+# Python, environments and tools
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Native builds
+*.so
+*.o
+*.tmp
+/build/
+/dist/
+
+# Local experiments and checkpoints
+/stage1/
+/stage2/
+/runs/
+*.pt
+*.pth
+*.ckpt
+*.log
+*.npz
+
+# Distribution files and local Git metadata
+/*.zip
+/*.bundle
+/.git-local/
+
+# Editor settings and local secrets
+.idea/
+.vscode/
+.DS_Store
+.env
+.env.*
+!.env.example
