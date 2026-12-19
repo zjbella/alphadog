@@ -1,18 +1,32 @@
-const engineSource=/*ENGINE*/
-let engine
+// Keep a single copy of the network for Worker and file:// fallback.
+function bootEngine(self){
+/*ENGINE*/
+  return play
+}
+let engine, localPlay
+function onPage(data){
+  if(!localPlay)localPlay=bootEngine({})
+  return localPlay(data)
+}
 async function request(moves,sims=0){
+  const data={moves,sims}
+  if(localPlay)return localPlay(data)
   if(!engine){
-    const url=URL.createObjectURL(new Blob([engineSource],{type:'text/javascript'}))
-    try{engine=new Worker(url)}finally{URL.revokeObjectURL(url)}
+    try{
+      const script='('+bootEngine.toString()+')(self)'
+      const url=URL.createObjectURL(new Blob([script],{type:'text/javascript'}))
+      try{engine=new Worker(url)}finally{URL.revokeObjectURL(url)}
+    }catch{
+      return onPage(data)
+    }
   }
-  // The board locks controls while a single request is pending.
   return new Promise((resolve,reject)=>{
     engine.onmessage=({data})=>data.error?reject(Error(data.error)):resolve(data)
-    engine.onerror=err=>{
+    engine.onerror=()=>{
       engine.terminate()
       engine=null
-      reject(err)
+      try{resolve(onPage(data))}catch(err){reject(err)}
     }
-    engine.postMessage({moves,sims})
+    engine.postMessage(data)
   })
 }

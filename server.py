@@ -20,7 +20,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/":
             return self.send_error(404)
-        self.reply((ROOT/"index.html").read_bytes(), "text/html")
+        self.reply((ROOT/"board.tmpl").read_bytes(), "text/html")
 
     def do_POST(self):
         if self.path != "/play" or self.headers.get_content_type() != "application/json":

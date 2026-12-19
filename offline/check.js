@@ -27,8 +27,8 @@ class Worker {
   }
 }
 async function test(){
-  const ui=vm.createContext({document,Worker,URL,Blob})
-  fields.sims={value:'32'}
+  const ui=vm.createContext({document,Worker:process.argv.includes('--no-worker')?undefined:Worker,URL,Blob,atob})
+  fields.sims={value:'16'}
   fields.side={value:'0'}
   await vm.runInContext(script,ui)
   const cells=fields.board.children

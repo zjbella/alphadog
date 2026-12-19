@@ -61,8 +61,8 @@ def export(source, target):
     for module in ("winograd.js", "engine.js"):
         script += (ROOT / "offline" / module).read_text(encoding="utf-8") + "\n"
     client = (ROOT / "offline/client.js").read_text(encoding="utf-8")
-    client = client.replace("/*ENGINE*/", json.dumps(script, ensure_ascii=False))
-    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    client = client.replace("/*ENGINE*/", script)
+    html = (ROOT / "board.tmpl").read_text(encoding="utf-8")
     start = html.index("// BEGIN TRANSPORT")
     end = html.index("// END TRANSPORT", start)
     html = html[:start] + client + html[end:]
@@ -75,6 +75,6 @@ def export(source, target):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=ROOT / "models/best.pt")
-    parser.add_argument("--out", type=Path, default=ROOT / "alphadog-best.html")
+    parser.add_argument("--out", type=Path, default=ROOT / "index.html")
     args = parser.parse_args()
     export(args.model, args.out)

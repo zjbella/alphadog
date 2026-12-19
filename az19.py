@@ -75,6 +75,8 @@ lib.features.argtypes = [C.POINTER(Board), C.c_void_p]
 lib.advance.argtypes = [C.POINTER(Board), C.c_int]
 lib.is_legal_move.argtypes = [C.POINTER(Board), C.c_int]
 lib.legal_mask.argtypes = [C.POINTER(Board), C.c_void_p]
+lib.layout_bias.argtypes = [C.POINTER(Board), C.c_void_p]
+lib.layout_bias.restype = None
 lib.ladder_dead_mask.argtypes = [C.POINTER(Board), C.c_void_p]
 lib.features.restype = lib.advance.restype = lib.legal_mask.restype = lib.ladder_dead_mask.restype = None
 lib.is_legal_move.restype = C.c_int
@@ -238,31 +240,6 @@ OPENING_EDGE_PENALTY, OPENING_OPEN_BONUS = _opening_tables()
 OPENING_BIAS = (OPENING_EDGE_PENALTY + OPENING_OPEN_BONUS).astype(np.float32)
 
 
-def _dynamic_opening_bias(ply, f):
-    """Match C++ mcts19.cpp: reward genuinely empty corners/sides and discourage early attachments."""
-    delta = np.zeros(P, dtype=np.float32)
-    if ply < OPENING_PLIES:
-        occ = ((f[0] != 0) | (f[1] != 0)).reshape(19, 19)
-        pad = np.pad(occ, 2, mode="constant", constant_values=False)
-        near_stone = np.zeros((19, 19), dtype=bool)
-        for dy in range(5):
-            for dx in range(5):
-                near_stone |= pad[dy:dy + 19, dx:dx + 19]
-        is_open = ~near_stone.ravel()
-        bias = OPENING_EDGE_PENALTY + np.where(is_open, OPENING_OPEN_BONUS, 0.0)
-        delta += (1.0 - ply / OPENING_PLIES) * bias
-    if ply < ANTI_ATTACH_PLIES:
-        enemy = (f[1] != 0).reshape(19, 19)
-        adj = np.zeros((19, 19), dtype=bool)
-        adj[1:, :] |= enemy[:-1, :]
-        adj[:-1, :] |= enemy[1:, :]
-        adj[:, 1:] |= enemy[:, :-1]
-        adj[:, :-1] |= enemy[:, 1:]
-        penalize = adj.ravel() & (f[7] == 0) & (f[8] == 0)
-        delta -= np.where(penalize, 2.5 * (1.0 - ply / ANTI_ATTACH_PLIES), 0.0)
-    return delta
-
-
 class Node:
     """Reference Python node kept for direct unit testing."""
     def __init__(self, board):
@@ -282,12 +259,10 @@ class Node:
         allowed = np.append(mask, bool(can_pass))
         if b.passes and b.score()*b.turn > 0:
             allowed[:P] = False
-        # Same dynamic opening prior for both colors and all opponents. Never force a move.
-        if b.ply < OPENING_PLIES:
-            logits[:P] += _dynamic_opening_bias(b.ply, f)
-        dead_ladder = b.ladder_dead_mask()
-        if dead_ladder.any():
-            logits[:P] -= 3.5 * dead_ladder
+        delta = np.empty(P, dtype=np.float32)
+        lib.layout_bias(b, delta.ctypes.data)
+        logits = logits.copy()
+        logits[:P] += delta
         if guide:
             mid = 0.0 if b.ply < 16 else ((b.ply - 16) / 16.0 if b.ply < 32 else 1.0)
             logits[:P] += guide*(3.5*f[7]+1.8*f[8]+.65*mid*f[10])

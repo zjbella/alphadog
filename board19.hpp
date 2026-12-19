@@ -13,6 +13,7 @@ constexpr int P = N * N;          // 361
 constexpr int ACTIONS = P + 1;    // 362 (index 361 is pass)
 constexpr int LIMIT = 722;
 constexpr int PLANES = 11;
+constexpr int SPREAD_END = 112;
 
 constexpr uint8_t TACT_ATARI_ENEMY = 1 << 0;
 constexpr uint8_t TACT_SELF_ATARI  = 1 << 1;
@@ -727,7 +728,7 @@ struct FastBoard {
 
         Bitboard occupied = color_bb[0];
         occupied |= color_bb[1];
-        const bool compute_open = (tact != nullptr && ply < 32);
+        const bool compute_open = (tact != nullptr && ply < SPREAD_END);
 
         for (int a = 0; a < P; ++a) {
             int8_t ca = cells[a];

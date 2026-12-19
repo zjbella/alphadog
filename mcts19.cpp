@@ -44,6 +44,33 @@ inline float opening_bias_at(int a, bool is_open) {
     return 0.0f;
 }
 
+// Soft layout guidance. Only quiet replies receive a local penalty.
+struct Layout {
+    float opening, attachment, spread;
+    int last;
+
+    Layout(int ply, int previous)
+        : opening(std::max(0.f, 1.f - float(ply) / OPENING_PLIES)),
+          attachment(std::max(0.f, 1.f - float(ply) / ANTI_ATTACH_PLIES)),
+          spread(std::max(0.f, std::min({1.f, (ply - 14) / 12.f, (SPREAD_END - ply) / float(SPREAD_END - 60)}))),
+          last(previous) {}
+
+    float bias(int a, uint8_t flags, bool urgent) const {
+        const bool open = flags & TACT_OPEN_AREA;
+        float delta = opening > 0 ? opening * opening_bias_at(a, open) : 0.f;
+        if (!urgent && (flags & TACT_ADJ_ENEMY)) delta -= 2.5f * attachment;
+        if (spread > 0 && !urgent && !(flags & TACT_ATARI_ENEMY)) {
+            const int r = a / N, c = a % N;
+            const int edge = std::min({r, c, N - 1 - r, N - 1 - c});
+            if (open && edge >= 2 && edge <= 5) delta += 2.5f * spread;
+            if (last >= 0 && last < P && std::abs(r - last / N) <= 2 &&
+                std::abs(c - last % N) <= 2) delta -= 3.0f * spread;
+        }
+        if (flags & TACT_LADDER_DEAD) delta -= 3.5f;
+        return delta;
+    }
+};
+
 struct MCTSEdge {
     int16_t action;
     int32_t child;      // -1 if uncreated, else index in nodes
@@ -69,6 +96,7 @@ struct PendingLeaf {
     int32_t tree_slot = -1;
     int32_t node_idx = -1;
     int ply = 0;
+    int last = P;
     int passes = 0;
     int turn = 1;
     uint8_t pass_to_win = 0;
@@ -318,6 +346,7 @@ struct MCTSTree {
         out_pending.tree_slot = tree_slot;
         out_pending.node_idx = u_idx;
         out_pending.ply = cur_board.ply;
+        out_pending.last = cur_board.last;
         out_pending.passes = cur_board.passes;
         out_pending.turn = cur_board.turn();
         out_pending.is_root = (u_idx == root_idx) ? 1 : 0;
@@ -356,12 +385,7 @@ struct MCTSTree {
         int n_allowed = 0;
 
         bool any_board_move = false;
-        const float opening_scale = (leaf.ply < OPENING_PLIES)
-            ? (1.0f - static_cast<float>(leaf.ply) / static_cast<float>(OPENING_PLIES))
-            : 0.0f;
-        const float attach_scale = (leaf.ply < ANTI_ATTACH_PLIES)
-            ? (1.0f - static_cast<float>(leaf.ply) / static_cast<float>(ANTI_ATTACH_PLIES))
-            : 0.0f;
+        const Layout layout(leaf.ply, leaf.last);
         const float mid_guide_scale = (leaf.ply < 16)
             ? 0.0f
             : (leaf.ply < 32 ? static_cast<float>(leaf.ply - 16) / 16.0f : 1.0f);
@@ -371,17 +395,7 @@ struct MCTSTree {
                     any_board_move = true;
                     float l = logits[a];
                     const uint8_t tf = leaf.tact[a];
-                    if (opening_scale > 0.0f) {
-                        l += opening_scale * opening_bias_at(a, (tf & TACT_OPEN_AREA) != 0);
-                    }
-                    if (attach_scale > 0.0f && (tf & TACT_ADJ_ENEMY) && !f_capture[a] && !f_escape[a]) {
-                        l -= 2.5f * attach_scale;
-                    }
-                    if (tf & TACT_LADDER_DEAD) {
-                        // Softly discourage running out a mathematically proven dead ladder
-                        // (kept soft rather than hard-pruned so rare ko threats remain legal).
-                        l -= 3.5f;
-                    }
+                    l += layout.bias(a, tf, f_capture[a] || f_escape[a]);
                     if (guide > 0.0f) {
                         float bonus = 3.5f * static_cast<float>(f_capture[a])
                                     + 1.8f * static_cast<float>(f_escape[a])
@@ -524,6 +538,19 @@ thread_local BatchContext tls_batch;
 }  // namespace
 
 extern "C" {
+
+// The paired-continuation policy uses exactly the same layout and ladder terms.
+void layout_bias(const Board& board, float* out) {
+    FastBoard fb;
+    fb.from_board(board);
+    int8_t x[PLANES * P];
+    uint8_t flags[P];
+    fb.extract_features(x, flags);
+    const Layout layout(board.ply, board.last);
+    for (int a = 0; a < P; ++a)
+        out[a] = layout.bias(a, flags[a], x[7 * P + a] || x[8 * P + a]);
+}
+
 
 void* mcts_tree_create(int max_nodes) {
     auto* t = new MCTSTree();

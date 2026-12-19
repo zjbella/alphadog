@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>十九路围棋</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f5f3eb;color:#203c36;font:15px/1.6 system-ui,sans-serif}
+main{width:min(100% - 36px,990px);margin:4vh auto}
+header,.line{display:flex;align-items:center;justify-content:space-between;gap:12px}
+header{border-bottom:1px solid #cccfc3;padding:10px 0 18px;margin-bottom:32px}
+h1,h2{font-family:"Songti SC","Noto Serif CJK SC",serif;margin:0;letter-spacing:2px}
+h1{font-size:26px}h2{font-size:24px}
+small,footer,label{color:#61736c;font-size:13px}
+b{font-weight:600}
+mark{background:#aa472e;color:white;border-radius:5px;padding:5px 7px;font-size:18px;margin-right:10px}
+section{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:36px;align-items:center}
+#board{display:grid;grid-template:repeat(19,minmax(0,1fr))/repeat(19,minmax(0,1fr));position:relative;aspect-ratio:1;padding:2.5%;border-radius:10px;
+background:repeating-linear-gradient(95deg,#ffffff09 0px,#6e38030a 2px,transparent 4px,transparent 10px),linear-gradient(120deg,#edc686,#d9a55d);
+box-shadow:0 5px #ae783d,0 12px 25px #65370a25}
+#board:before{position:absolute;content:"";inset:5%;background:linear-gradient(to right,#624624 1px,transparent 1px),linear-gradient(#624624 1px,transparent 1px);background-size:5.555556% 5.555556%;box-shadow:1px 1px #624624}
+button,select{font:inherit;color:inherit;cursor:pointer;background:transparent;border:1px solid #bcc5bb;border-radius:8px;padding:10px;width:100%}
+button:disabled{cursor:default}
+#board button{position:relative;border:0;padding:0;display:grid;place-items:center}
+.star:before{content:"";background:#50381d;width:13%;aspect-ratio:1;border-radius:50%;position:absolute}
+.B:after,.W:after,#board button:enabled:hover:after{content:"";width:91%;aspect-ratio:1;border-radius:50%;box-shadow:1px 3px 4px #0005;z-index:1;
+background:radial-gradient(circle at 32% 24%,#565653,#151616 60%,#050605)}
+.W:after,#board.white button:enabled:hover:after{background:radial-gradient(circle at 32% 24%,white,#f8f7ee 56%,#b9b9b2)}
+#board button:enabled:hover:after{opacity:.5}
+i{position:absolute;z-index:2;width:26%;aspect-ratio:1;border:1px solid #de6843;border-radius:100%}
+aside{background:#fffef9;border:1px solid #e3dfd2;border-radius:16px;padding:24px}
+#detail{min-height:48px;font-size:14px;margin:7px 0 16px;color:#68776d}
+#panel{padding:17px 0;border-block:1px solid #e5e4db;margin-bottom:16px}
+select{margin:5px 0 14px;background:#fffef9}
+#reset{background:#204e43;color:white;border:0;margin-top:12px}
+aside button:disabled{opacity:.45}
+aside button:enabled:hover{filter:brightness(.91);background-color:#e4e9df}
+footer{margin-top:24px}
+@media(max-width:780px){section{grid-template-columns:1fr;gap:24px}main{max-width:590px;margin:12px auto}header{margin-bottom:20px}aside{padding:18px}h1{font-size:21px}}
+</style>
+<main>
+<header><h1><mark>弈</mark>围棋</h1><small id="rule">十九路棋盘　白贴 7.5 目</small></header>
+<section>
+<div id="board" aria-label="围棋棋盘"></div>
+<aside>
+<div class="line"><h2 id="status">正在载入</h2><small id="ply"></small></div>
+<div id="detail" role="status"></div>
+<div id="panel" class="line"><small>若现在终局</small><b id="score"></b></div>
+<label>每手模拟次数<select id="sims"><option>6</option><option selected>16</option><option>32</option><option>64</option><option>128</option></select></label>
+<label>我的棋色（新局生效）<select id="side"><option value="0">黑棋 · 先手</option><option value="1">白棋 · 后手</option></select></label>
+<div class="line"><button id="pass">停一手</button><button id="undo">悔棋</button></div>
+<button id="reset">开始新局</button>
+</aside>
+</section>
+<footer>双方连续停手或达到 722 手时终局。按盘面数子，未提走的死子仍按活子计。红圈标记上一手。</footer>
+</main>
+<script>
+const $ = id => document.getElementById(id)
+const board = $('board')
+let state, human=0, busy=false
+const size=19, passMove=size*size
+const stars=[60,66,72,174,180,186,288,294,300]
+const coord = i => 'ABCDEFGHJKLMNOPQRST'[i%size]+(size-Math.floor(i/size))
+for(let i=0;i<passMove;i++){
+  const cell=document.createElement('button')
+  cell.disabled=true
+  cell.onclick=()=>play(i)
+  board.append(cell)
+}
+function render(){
+  const n=state.moves.length, last=state.moves[n-1], turn=n%2
+  const lead=(state.score>0?'黑':'白')+'棋'
+  board.className=turn?'white':''
+  Array.from(board.children).forEach((cell,i)=>{
+    const stone=state.board[i]
+    cell.className=stone==='.'?(stars.includes(i)?'star':''):stone
+    cell.innerHTML=i===last?'<i></i>':''
+    cell.disabled=busy||state.over||turn!==human||state.legal[i]!=='1'
+    cell.setAttribute('aria-label',coord(i)+({B:'黑子',W:'白子','.':'空位'})[stone])
+  })
+  $('status').textContent=state.over?lead+'胜':turn===human?'轮到你落子':'AI 思考中…'
+  $('ply').textContent=n+' 手'
+  $('score').textContent=n<2&&!state.over?'开局暂不计分':lead+'领先 '+Math.abs(state.score)+' 目'
+  $('detail').textContent=state.over?'本局结束，可悔棋或开始新局。':
+    (n?(turn===human?'AI':'你')+(last===passMove?' 停一手':' 落在 '+coord(last)):'点击交叉点落子。')+
+    (state.visits?' · 搜索估值 '+Math.round(state.rate*100)+'%（'+state.visits+' 次）':'')
+  $('pass').disabled=busy||state.over||turn!==human
+  $('undo').disabled=busy||n<=human
+  for(const key of ['reset','sims','side']) $(key).disabled=busy
+}
+// BEGIN TRANSPORT
+async function request(moves,sims=0){
+  const response=await fetch('/play',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({moves,sims})})
+  if(!response.ok) throw Error('请求失败，请重开一局。')
+  return response.json()
+}
+// END TRANSPORT
+async function update(moves){
+  if(busy)return
+  busy=true
+  if(state)render()
+  try{
+    state=await request(moves)
+    if(!state.over&&moves.length%2!==human){
+      render()
+      state=await request(moves,Number($('sims').value))
+    }
+    busy=false
+    render()
+  }catch(err){
+    busy=false
+    if(state)render()
+    $('status').textContent='连接失败'
+    $('detail').textContent='请检查本地服务并重新开始。'
+  }
+}
+function play(i){return update([...state.moves,i])}
+$('pass').onclick=()=>play(passMove)
+$('reset').onclick=()=>{if(!busy){human=Number($('side').value);return update([])}}
+$('undo').onclick=()=>update(state.moves.slice(0,state.moves.length%2===human?-2:-1))
+$('pass').disabled=$('undo').disabled=$('reset').disabled=true
+update([])
+</script>
+</html>

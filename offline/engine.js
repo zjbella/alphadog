@@ -248,11 +248,18 @@ function isOpen5x5(cells,i){
       if(cells[r*19+c])return false
   return true
 }
+function safeAtari(b,i){
+  const gs=groups(b)
+  if(!around[i].some(j=>b.cells[j]===-b.turn && gs[j].liberties===2))return false
+  return groups(move(b,i))[i].liberties>=2
+}
 function expand(b){
   const deadLadder=new Uint8Array(P)
   const x=features(b,deadLadder), [p,value]=infer(x)
   const finish=b.passes && score(b)*b.turn>0
   const antiPlies=W.anti_attach_plies||0
+  // Keep this schedule aligned with Layout::bias in mcts19.cpp.
+  const spread=Math.max(0,Math.min(1,(b.ply-14)/12,(112-b.ply)/52))
   let count=0
   for(let i=0;i<P;i++){
     if(finish || !x[6*P+i] || x[9*P+i])p[i]=-Infinity
@@ -270,6 +277,12 @@ function expand(b){
         let adjEnemy=false
         for(const j of around[i])if(b.cells[j]===-b.turn){adjEnemy=true;break}
         if(adjEnemy)p[i]-=2.5*(1-b.ply/antiPlies)
+      }
+      if(spread>0 && !x[7*P+i] && !x[8*P+i]){
+        const r=Math.floor(i/19), c=i%19, edge=Math.min(r,c,18-r,18-c)
+        if(edge>=2 && edge<=5 && isOpen5x5(b.cells,i))p[i]+=2.5*spread
+        if(b.last<P && Math.abs(r-Math.floor(b.last/19))<=2 &&
+           Math.abs(c-b.last%19)<=2 && !safeAtari(b,i))p[i]-=3*spread
       }
       if(deadLadder[i])p[i]-=3.5
     }
@@ -310,7 +323,7 @@ function simulate(node){
 function play({moves,sims}){
   let b=start(), visits=0, rate=0
   for(const a of moves){
-    if(over(b) || !Number.isInteger(a) || a<0 || a>P || (a!==PASS && !features(b)[6*P+a]))
+    if(over(b) || !Number.isInteger(a) || a<0 || a>P || (a!==PASS && !legalAt(b,a)))
       throw Error('非法棋谱')
     b=move(b,a)
   }

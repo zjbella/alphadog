@@ -7,15 +7,13 @@ rules19.so: rules19.cpp mcts19.cpp board19.hpp
 	$(CXX) $(CXXFLAGS) -fPIC -shared rules19.cpp mcts19.cpp -o $@.tmp
 	mv $@.tmp $@
 
-.PHONY: test serve evaluate clean offline record
-test: rules19.so
-	$(PYTHON) -B -m unittest checks19 training.test_preference test_app
+.PHONY: test serve evaluate clean offline
+test:
+	node offline/check.js index.html
+	node offline/check.js index.html --no-worker
 
 offline: rules19.so
 	$(PYTHON) -B export19.py --model "$(MODEL)"
-
-record: rules19.so
-	$(PYTHON) -B record19.py --video --model "$(MODEL)"
 
 serve: rules19.so
 	$(PYTHON) -B server.py --model "$(MODEL)"

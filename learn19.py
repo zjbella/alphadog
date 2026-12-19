@@ -25,7 +25,7 @@ def arguments(argv=None):
         base = name == "stage1"
         p.add_argument("--device", choices=["cpu", "cuda"], default="cuda" if torch.cuda.is_available() else "cpu")
         p.add_argument("--threads", type=int, default=2)
-        p.add_argument("--sims", type=int, default=32 if name == "eval" else 48)
+        p.add_argument("--sims", type=int, default=16)
         if name == "eval":
             p.add_argument("--model", type=Path, default=Path("stage2/latest.pt"))
             p.add_argument("--against", type=Path, default=Path("models/best.pt"))
@@ -42,7 +42,7 @@ def arguments(argv=None):
         p.add_argument("--lr", type=float, default=.0005 if base else .0002)
         p.add_argument("--min-lr", type=float, default=.0002 if base else .00003)
         p.add_argument("--guide", type=float, default=1. if base else .5)
-        p.add_argument("--fast-sims", type=int, default=10,
+        p.add_argument("--fast-sims", type=int, default=0,
                        help="Playout Cap Randomization 快速模拟次数，0 表示禁用")
         p.add_argument("--full-prob", type=float, default=.35,
                        help="使用完整模拟并计入策略训练的概率")
@@ -51,7 +51,7 @@ def arguments(argv=None):
         p.add_argument("--score-lr", "--aux-lr", dest="score_lr", type=float, default=.003)
         p.add_argument("--replay-rounds", type=int, default=4 if base else 16)
         p.add_argument("--replay-ratio", type=float, default=1.0 if base else 1.5)
-        p.add_argument("--opening-seed-prob", type=float, default=0.5,
+        p.add_argument("--opening-seed-prob", type=float, default=0.0,
                        help="训练对局以经典空角开局起步的概率（其余从空盘开始）")
         if base:
             p.add_argument("--expand-from", type=Path, help="扩容旧阶段一网络，重新初始化 AdamW")
@@ -197,8 +197,6 @@ def train(a, device):
     a.out.mkdir(parents=True, exist_ok=True)
     def log(line):
         print(line, flush=True)
-        with (a.out/"train.log").open("a", encoding="utf-8") as f:
-            print(line, file=f)
     log(f"device={device} start={start} target={a.rounds} config={net.config} {schedule}")
     for step in range(start+1, a.rounds+1):
         begin = time.monotonic()
