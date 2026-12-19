@@ -1,4 +1,4 @@
-"""Two stages: neural MCTS self-play, then EMA self-play with score and replay."""
+"""Neural MCTS self-play, then EMA self-play with replay and paired move ranking."""
 import argparse
 import copy
 import hashlib
@@ -12,6 +12,7 @@ from az19 import Net, OPENING_PLIES, load_net
 from training.optimization import ema_step, optimize, score_head
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import evaluate, play
+from training.preference import compare
 
 
 def arguments(argv=None):
@@ -47,13 +48,15 @@ def arguments(argv=None):
             p.add_argument("--epsilon", type=float, default=.12)
             p.add_argument("--score-weight", type=float, default=.2)
             p.add_argument("--score-lr", type=float, default=.003)
+            p.add_argument("--forks", type=int, default=8, help="每盘最多比较的局面数，0 表示禁用")
+            p.add_argument("--rank-weight", type=float, default=.12)
             p.add_argument("--replay-rounds", type=int, default=4)
     a = parser.parse_args(argv)
     if a.stage != "eval" and (a.games % 2 or a.seed < 0):
         parser.error("games 必须为偶数，seed 不得为负")
     for key, value in vars(a).items():
         if type(value) in (int, float) and (not np.isfinite(value) or value < 0 or
-                (value == 0 and key not in ("seed", "guide", "epsilon", "decay", "entropy"))):
+                (value == 0 and key not in ("seed", "guide", "epsilon", "decay", "entropy", "forks"))):
             parser.error(f"{key} 数值无效")
     if a.stage == "stage2" and (a.decay >= 1 or a.epsilon > 1 or a.replay_rounds < 2):
         parser.error("decay 应小于 1，epsilon 不超过 1，replay-rounds 至少为 2")
@@ -132,17 +135,22 @@ def train(a, device):
         with (a.out/"train.log").open("a", encoding="utf-8") as f:
             print(line, file=f)
     log(f"device={device} start={start} target={a.rounds} config={net.config} {schedule}")
-    exploration = dict(guide=a.guide)
-    if post:
-        exploration.update(temperature=a.temperature, epsilon=a.epsilon)
     for step in range(start+1, a.rounds+1):
         begin = time.monotonic()
         rng = np.random.default_rng(a.seed + step + (1000000 if post else 0))
+        exploration = dict(guide=a.guide)
+        if post:
+            exploration.update(temperature=a.temperature, epsilon=a.epsilon)
+        forks = []
+        pair_rng = np.random.default_rng(a.seed + step + 2000000)
+        if post and a.forks:
+            exploration.update(forks=forks, forks_per_game=a.forks, fork_rng=pair_rng)
         data, margins, capped = play(net, ema, a.games, a.sims, rng, **exploration)
         black = sum(int(x[4, 0, 0]) for x, *_ in data)
         targets = np.stack([row[1] for row in data])
         mixed = with_replay(data, history, a.replay_rounds, rng) if post else data
-        p, v, h, loss, mae = optimize(net, opt, mixed, a, rng, scorer)
+        pairs = compare(forks, ema)
+        p, v, h, loss, mae, rank = optimize(net, opt, mixed, a, rng, scorer, pairs, pair_rng)
         extra = {}
         stats = ""
         if post:
@@ -152,6 +160,7 @@ def train(a, device):
             black_wins = (margins[::2] > 0).sum() + (margins[1::2] < 0).sum()
             stats = (f" black_wins={black_wins}/{a.games} vs_ema={(margins > 0).mean():.1%}"
                      f" replay={len(mixed)-len(data)}"
+                     f" forks={len(forks)} pairs={len(pairs)} rank={rank:.4f}"
                      f" pool_rounds={len(history)} score_loss={loss:.4f} score_mae={mae:.2f}")
         save(target, net, stage=a.stage, step=step, schedule=schedule,
              optimizer=opt.state_dict(), device=str(device), **extra)

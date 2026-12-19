@@ -1,0 +1,98 @@
+"""Same-position policy ranking from paired, frozen-policy continuations."""
+from dataclasses import dataclass
+
+import numpy as np
+import torch
+from torch.nn import functional as F
+
+from az19 import Board, LIMIT, Node, OPENING_PLIES, P
+
+
+@dataclass(frozen=True)
+class Fork:
+    board: Board
+    first: int
+    second: int
+
+
+def sample_forks(history, count, rng):
+    """Sample across the game, avoiding forced moves and near-empty openings."""
+    eligible = []
+    for board, pi in history:
+        if board.ply < OPENING_PLIES:
+            continue
+        candidates = np.flatnonzero(pi[:P])
+        if candidates.size >= 2:
+            eligible.append((board, candidates, pi))
+    forks = []
+    if not eligible or not count:
+        return forks
+    for group in np.array_split(np.arange(len(eligible)), min(count, len(eligible))):
+        board, moves, pi = eligible[rng.choice(group)]
+        # Randomize ties, which are frequent with only 16 root visits.
+        moves = rng.permutation(moves)
+        a, b = moves[np.argsort(-pi[moves], kind="stable")[:2]]
+        forks.append(Fork(board, int(a), int(b)))
+    return forks
+
+
+@torch.inference_mode()
+def finish(boards, ema):
+    """Roll out all branches in parallel using the same greedy EMA for both sides."""
+    ema.eval()
+    device = next(ema.parameters()).device
+    active = [i for i, b in enumerate(boards) if not b.over]
+    while active:
+        x = np.stack([boards[i].features() for i in active])
+        inputs = torch.as_tensor(x, dtype=torch.float32, device=device)
+        logits, _ = ema(inputs.contiguous(memory_format=torch.channels_last))
+        scores = logits.cpu().numpy()
+        pending = []
+        for i, features, row in zip(active, x, scores):
+            node = Node(boards[i])
+            node.expand(features, row, 0., False, None, 0.)
+            boards[i] = boards[i].child(int(node.prior.argmax()), checked=False)
+            if not boards[i].over:
+                pending.append(i)
+        active = pending
+
+
+def compare(forks, ema):
+    """Return (features, preferred point, other point, positive gap in points)."""
+    if not forks:
+        return []
+    boards = [f.board.child(a) for f in forks for a in (f.first, f.second)]
+    finish(boards, ema)
+    pairs = []
+    for f, left, right in zip(forks, boards[::2], boards[1::2]):
+        if left.ply == LIMIT or right.ply == LIMIT:
+            continue
+        gap = f.board.turn * (left.score() - right.score())
+        if abs(gap) < 2:
+            continue
+        good, bad = (f.first, f.second) if gap > 0 else (f.second, f.first)
+        pairs.append((f.board.features(), good, bad, abs(gap)))
+    return pairs
+
+
+def ranking_loss(logits, good, bad, gap):
+    """Pairwise logistic loss. A single large swing cannot dominate the batch."""
+    rows = torch.arange(len(good), device=logits.device)
+    difference = logits[rows, good] - logits[rows, bad]
+    return (F.softplus(-difference) * (gap / 10.).clamp(max=1.)).mean()
+
+
+def pair_batch_loss(net, examples, rng):
+    """Rotate and reflect both candidate points with their board before ranking."""
+    device = next(net.parameters()).device
+    x, good, bad, gap = [torch.as_tensor(np.stack(col), device=device)
+                         for col in zip(*examples)]
+    order = torch.arange(P, device=device).reshape(19, 19)
+    k = int(rng.integers(4))
+    x, order = x.rot90(k, (-2, -1)), order.rot90(k)
+    if rng.random() < .5:
+        x, order = x.flip(-1), order.flip(-1)
+    # order is new index -> old index. Invert it to move the labels.
+    remap = order.flatten().argsort()
+    logits, _ = net(x.float().contiguous(memory_format=torch.channels_last))
+    return ranking_loss(logits, remap[good], remap[bad], gap.float())

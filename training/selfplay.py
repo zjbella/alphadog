@@ -4,6 +4,7 @@ import time
 import numpy as np
 
 from az19 import Board, P, LIMIT, search, best_action
+from training.preference import sample_forks
 
 
 def choose_move(ply, pi, visits, prior, rng, training, epsilon):
@@ -18,7 +19,8 @@ def choose_move(ply, pi, visits, prior, rng, training, epsilon):
     return greedy
 
 
-def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., epsilon=0.):
+def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., epsilon=0.,
+         forks=None, forks_per_game=0, fork_rng=None):
     """One synchronized batch. Opponent stays frozen for every game in this batch."""
     boards = [Board.start() for _ in range(games)]
     histories = [[] for _ in boards]
@@ -36,7 +38,7 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
                 # Include both colors: even if the learner loses every game,
                 # each trajectory supplies alternating win/loss targets.
                 if training:
-                    histories[i].append((b.features(), pi, b.turn))
+                    histories[i].append((b, pi))
                 a = choose_move(b.ply, pi, visits, prior, rng, training, epsilon)
                 boards[i] = b.child(a, checked=False)
     samples, margins = [], []
@@ -44,13 +46,15 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
         if training:
             history = histories[i]
             if (len(history) != b.ply or len(history) < 2 or
-                    any(side != (-1 if j%2 else 1) for j, (_, _, side) in enumerate(history))):
+                    any(board.ply != j for j, (board, _) in enumerate(history))):
                 raise RuntimeError(f"第 {i+1} 盘未完整记录双方局面")
+            if forks is not None:
+                forks.extend(sample_forks(history, forks_per_game, fork_rng))
         score = b.score()
         margins.append(score*sides[i])
-        for x, pi, side in histories[i]:
+        for board, pi in histories[i]:
             # The same terminal margin provides both targets, in the mover's frame.
-            samples.append((x, pi, side*np.sign(score), side*score))
+            samples.append((board.features(), pi, board.turn*np.sign(score), board.turn*score))
     return samples, np.asarray(margins), sum(b.ply == LIMIT for b in boards)
 
 

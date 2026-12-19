@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>方寸 · 十九路围棋</title>
+<title>十九路围棋</title>
 <style>
 *{box-sizing:border-box}
 body{margin:0;background:#f5f3eb;color:#203c36;font:15px/1.6 system-ui,sans-serif}
@@ -39,14 +39,13 @@ footer{margin-top:24px}
 @media(max-width:780px){section{grid-template-columns:1fr;gap:24px}main{max-width:590px;margin:12px auto}header{margin-bottom:20px}aside{padding:18px}h1{font-size:21px}}
 </style>
 <main>
-<header><h1><mark>弈</mark>方寸围棋</h1><small id="rule">十九路棋盘　白贴 7.5 目</small></header>
+<header><h1><mark>弈</mark>围棋</h1><small id="rule">十九路棋盘　白贴 7.5 目</small></header>
 <section>
 <div id="board" aria-label="围棋棋盘"></div>
 <aside>
 <div class="line"><h2 id="status">正在载入</h2><small id="ply"></small></div>
 <div id="detail" role="status"></div>
 <div id="panel" class="line"><small>若现在终局</small><b id="score"></b></div>
-<p class="line"><small>对手</small><b id="mode">加载中</b></p>
 <label>每手模拟次数<select id="sims"><option>6</option><option selected>16</option><option>32</option><option>128</option></select></label>
 <label>我的棋色（新局生效）<select id="side"><option value="0">黑棋 · 先手</option><option value="1">白棋 · 后手</option></select></label>
 <div class="line"><button id="pass">停一手</button><button id="undo">悔棋</button></div>
@@ -88,8 +87,6 @@ function render(){
   $('pass').disabled=busy||state.over||turn!==human
   $('undo').disabled=busy||n<=human
   for(const key of ['reset','sims','side']) $(key).disabled=busy
-  const stage=state.model==='latest'?'阶段二':'阶段一'
-  $('mode').textContent=state.step?stage+' · 第 '+state.step+' 轮':stage
 }
 // BEGIN TRANSPORT
 async function request(moves,sims=0){

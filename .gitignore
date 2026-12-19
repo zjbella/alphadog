@@ -41,3 +41,7 @@ htmlcov/
 
 # Local single-file board with embedded model
 /alphadog.html
+/alphadog-ranked.html
+
+# Locally rendered video
+/demo/*.mp4

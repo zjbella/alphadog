@@ -50,6 +50,6 @@ async function test(){
   assert.equal(fields.ply.textContent,'3 手')
   await fields.undo.onclick()
   assert.equal(fields.ply.textContent,'1 手')
-  console.log(fields.mode.textContent, '黑白双方落子、悔棋、停手、终局与新局通过')
+  console.log('黑白双方落子、悔棋、停手、终局与新局通过')
 }
 test().catch(e=>{console.error(e);process.exitCode=1})

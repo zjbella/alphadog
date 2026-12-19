@@ -64,6 +64,6 @@ def export(source, target):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=ROOT / "stage2/latest.pt")
-    parser.add_argument("--out", type=Path, default=ROOT / "alphadog.html")
+    parser.add_argument("--out", type=Path, default=ROOT / "alphadog-ranked.html")
     args = parser.parse_args()
     export(args.model, args.out)
