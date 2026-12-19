@@ -1,4 +1,4 @@
-"""Two stages: neural MCTS self-play, then EMA self-play with score and replay."""
+"""Neural MCTS self-play, then EMA self-play with replay and paired move ranking."""
 import argparse
 import copy
 import hashlib
@@ -8,10 +8,12 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from az19 import Net, load_net
+from az19 import Net, OPENING_PLIES, load_net
 from training.optimization import ema_step, optimize, score_head
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import evaluate, play
+from training.preference import compare
+from training.expand import expand_network
 
 
 def arguments(argv=None):
@@ -22,24 +24,24 @@ def arguments(argv=None):
         base = name == "stage1"
         p.add_argument("--device", choices=["cpu", "cuda"], default="cuda" if torch.cuda.is_available() else "cpu")
         p.add_argument("--threads", type=int, default=2)
-        p.add_argument("--seed", type=int, default=73 if name == "eval" else 42)
-        p.add_argument("--games", type=int, default=32 if name == "eval" else 16)
-        p.add_argument("--sims", type=int, default=8 if base else 16)
+        p.add_argument("--sims", type=int, default=32)
         if name == "eval":
-            p.add_argument("--pairs", type=int, default=16)
             p.add_argument("--model", type=Path, default=Path("stage2/latest.pt"))
-            p.add_argument("--against", type=Path, default=Path("stage1/base.pt"))
+            p.add_argument("--against", type=Path, default=Path("models/best.pt"))
             continue
+        p.add_argument("--seed", type=int, default=42)
+        p.add_argument("--games", type=int, default=4)
         p.add_argument("--out", type=Path, default=Path(name))
         p.add_argument("--resume", action="store_true")
-        p.add_argument("--rounds", type=int, default=4 if base else 14)
-        p.add_argument("--updates", type=int, default=100 if base else 36)
-        p.add_argument("--batch", type=int, default=64)
-        p.add_argument("--lr", type=float, default=.003 if base else .0001)
+        p.add_argument("--rounds", type=int, default=4 if base else 16)
+        p.add_argument("--updates", type=int, default=64 if base else 24)
+        p.add_argument("--batch", type=int, default=32)
+        p.add_argument("--lr", type=float, default=.0003 if base else .00005)
         p.add_argument("--guide", type=float, default=1. if base else .5)
         if base:
-            p.add_argument("--channels", type=int, default=16)
-            p.add_argument("--blocks", type=int, default=1)
+            p.add_argument("--expand-from", type=Path, help="扩容旧阶段一网络，重新初始化 AdamW")
+            p.add_argument("--channels", type=int, default=64)
+            p.add_argument("--blocks", type=int, default=4)
         else:
             p.add_argument("--base", type=Path, default=Path("stage1/base.pt"))
             p.add_argument("--decay", type=float, default=.9)
@@ -48,13 +50,16 @@ def arguments(argv=None):
             p.add_argument("--epsilon", type=float, default=.12)
             p.add_argument("--score-weight", type=float, default=.2)
             p.add_argument("--score-lr", type=float, default=.003)
+            p.add_argument("--forks", type=int, default=6, help="每盘最多比较的局面数，0 表示禁用")
+            p.add_argument("--rollouts", type=int, default=3, help="每个候选动作的配对续局次数")
+            p.add_argument("--rank-weight", type=float, default=.08)
             p.add_argument("--replay-rounds", type=int, default=4)
     a = parser.parse_args(argv)
-    if a.games % 2 or a.seed < 0:
+    if a.stage != "eval" and (a.games % 2 or a.seed < 0):
         parser.error("games 必须为偶数，seed 不得为负")
     for key, value in vars(a).items():
         if type(value) in (int, float) and (not np.isfinite(value) or value < 0 or
-                (value == 0 and key not in ("seed", "guide", "epsilon", "decay", "entropy"))):
+                (value == 0 and key not in ("seed", "guide", "epsilon", "decay", "entropy", "forks"))):
             parser.error(f"{key} 数值无效")
     if a.stage == "stage2" and (a.decay >= 1 or a.epsilon > 1 or a.replay_rounds < 2):
         parser.error("decay 应小于 1，epsilon 不超过 1，replay-rounds 至少为 2")
@@ -78,8 +83,10 @@ def initialize(a, device):
     if target.exists() and not a.resume:
         raise FileExistsError(f"{target} 已存在，请指定新目录或使用 --resume")
     schedule = {k: v for k, v in vars(a).items()
-                if k not in ("device", "out", "resume", "rounds", "threads", "base")}
+                if k not in ("device", "out", "resume", "rounds", "threads", "base", "expand_from")}
+    schedule["opening_prior_plies"] = OPENING_PLIES
     if post:
+        schedule["value_weighting"] = "sqrt_outcome_cap2"
         if target.resolve() == a.base.resolve():
             raise ValueError("输出不能覆盖第一阶段模型")
         base = load(a.base)
@@ -89,10 +96,14 @@ def initialize(a, device):
         schedule["base_sha256"] = hashlib.sha256(a.base.read_bytes()).hexdigest()
     else:
         config = (a.channels, a.blocks)
+        if a.expand_from:
+            schedule["expanded_from_sha256"] = hashlib.sha256(a.expand_from.read_bytes()).hexdigest()
     ck = load(target) if a.resume else None
     if ck is not None and (ck.get("stage") != a.stage or ck.get("schedule") != schedule):
         raise ValueError("续训需要相同阶段、起点和训练配置")
     net = Net(*config).to(device, memory_format=torch.channels_last)
+    if not post and not ck and a.expand_from:
+        expand_network(net, load(a.expand_from))
     opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
     ema = scorer = None
     if post:
@@ -131,24 +142,36 @@ def train(a, device):
         with (a.out/"train.log").open("a", encoding="utf-8") as f:
             print(line, file=f)
     log(f"device={device} start={start} target={a.rounds} config={net.config} {schedule}")
-    exploration = dict(guide=a.guide)
-    if post:
-        exploration.update(temperature=a.temperature, epsilon=a.epsilon)
     for step in range(start+1, a.rounds+1):
         begin = time.monotonic()
         rng = np.random.default_rng(a.seed + step + (1000000 if post else 0))
+        exploration = dict(guide=a.guide)
+        if post:
+            exploration.update(temperature=a.temperature, epsilon=a.epsilon)
+        forks = []
+        pair_rng = np.random.default_rng(a.seed + step + 2000000)
+        if post and a.forks:
+            exploration.update(forks=forks, forks_per_game=a.forks, fork_rng=pair_rng)
         data, margins, capped = play(net, ema, a.games, a.sims, rng, **exploration)
         black = sum(int(x[4, 0, 0]) for x, *_ in data)
         targets = np.stack([row[1] for row in data])
         mixed = with_replay(data, history, a.replay_rounds, rng) if post else data
-        p, v, h, loss, mae = optimize(net, opt, mixed, a, rng, scorer)
+        pairs = []
+        if forks:
+            rollout_rng = np.random.default_rng(a.seed + step + 3000000)
+            pairs = compare(forks, ema, a.rollouts, rollout_rng)
+        p, v, h, loss, mae, rank = optimize(net, opt, mixed, a, rng, scorer, pairs, pair_rng)
         extra = {}
         stats = ""
         if post:
             ema_step(ema, net, a.decay)
             packed = (packed+[pack_round(data)])[-a.replay_rounds:]
             extra = dict(ema=ema.state_dict(), score_head=scorer.state_dict(), replay=packed)
-            stats = (f" vs_ema={(margins > 0).mean():.1%} replay={len(mixed)-len(data)}"
+            black_wins = (margins[::2] > 0).sum() + (margins[1::2] < 0).sum()
+            stats = (f" black_wins={black_wins}/{a.games} vs_ema={(margins > 0).mean():.1%}"
+                     f" replay={len(mixed)-len(data)}"
+                     f" forks={len(forks)} continuations={2*len(forks)*a.rollouts}"
+                     f" pairs={len(pairs)} rank={rank:.4f}"
                      f" pool_rounds={len(history)} score_loss={loss:.4f} score_mae={mae:.2f}")
         save(target, net, stage=a.stage, step=step, schedule=schedule,
              optimizer=opt.state_dict(), device=str(device), **extra)
@@ -162,7 +185,6 @@ def train(a, device):
 if __name__ == "__main__":
     args = arguments()
     torch.set_num_threads(args.threads)
-    torch.manual_seed(args.seed)
     device = torch.device(args.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -172,4 +194,5 @@ if __name__ == "__main__":
     if args.stage == "eval":
         evaluate(load_net(args.model, device), load_net(args.against, device), args)
     else:
+        torch.manual_seed(args.seed)
         train(args, device)

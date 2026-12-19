@@ -20,9 +20,24 @@ using namespace go19;
 namespace {
 
 constexpr float C_PUCT = 2.0f;
+constexpr int OPENING_PLIES = 32;
 constexpr int32_t DEFAULT_MAX_NODES = 200000;
 constexpr int32_t COMPACT_NODE_THRESHOLD = 1024;
 constexpr size_t COMPACT_EDGE_THRESHOLD = 65536;
+
+inline float opening_bias_at(int a) {
+    const int r = a / 19;
+    const int c = a % 19;
+    const int er = std::min(r, 18 - r);
+    const int ec = std::min(c, 18 - c);
+    const int near = std::min(er, ec);
+    const int far = std::max(er, ec);
+    if (near == 0) return -6.0f;
+    if (near == 1) return -3.0f;
+    if (near <= 3 && far <= 3) return 3.0f;
+    if (near <= 3) return 1.0f;
+    return 0.0f;
+}
 
 struct MCTSEdge {
     int16_t action;
@@ -328,11 +343,17 @@ struct MCTSTree {
         int n_allowed = 0;
 
         bool any_board_move = false;
+        const float opening_scale = (leaf.ply < OPENING_PLIES)
+            ? (1.0f - static_cast<float>(leaf.ply) / static_cast<float>(OPENING_PLIES))
+            : 0.0f;
         if (!leaf.pass_to_win) {
             for (int a = 0; a < P; ++a) {
                 if (f_legal[a] && !f_eye[a]) {
                     any_board_move = true;
                     float l = logits[a];
+                    if (opening_scale > 0.0f) {
+                        l += opening_scale * opening_bias_at(a);
+                    }
                     if (guide > 0.0f) {
                         uint8_t tf = leaf.tact[a];
                         float bonus = 3.5f * static_cast<float>(f_capture[a])

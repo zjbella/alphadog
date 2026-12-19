@@ -39,9 +39,10 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--run19", type=Path, default=ROOT/"stage2", help="模型目录")
+    parser.add_argument("--model", "--run19", type=Path, default=ROOT / "models/best.pt",
+                        help="模型文件或训练目录")
     args = parser.parse_args()
-    game = NeuralGame(args.run19)
+    game = NeuralGame(args.model)
     with ThreadingHTTPServer(("127.0.0.1", 8765), Handler) as server:
         server.game = game
         print("http://127.0.0.1:8765", flush=True)

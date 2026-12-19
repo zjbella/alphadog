@@ -4,6 +4,7 @@ import torch
 from torch.nn import functional as F
 
 from az19 import P
+from training.preference import pair_batch_loss
 
 
 def move_entropy(logits, x):
@@ -24,7 +25,18 @@ def score_head(channels):
                                torch.nn.Linear(channels, 32), torch.nn.ReLU(), torch.nn.Linear(32, 1))
 
 
-def optimize(net, opt, data, args, rng, scorer=None):
+def outcome_weights(data):
+    """Reduce color shortcuts in value learning, keeping both sides of a game together."""
+    black_won = np.fromiter(((x[4, 0, 0] > 0) == (z > 0) for x, _, z, _ in data),
+                            dtype=bool, count=len(data))
+    counts = np.bincount(black_won, minlength=2)
+    # Square-root correction, capped at 2:1 to limit the effect of a rare upset.
+    weights = np.sqrt(counts.max() / counts.clip(min=1)).clip(max=2)
+    sample = weights[black_won.astype(int)]
+    return (sample / sample.mean()).astype(np.float32)
+
+
+def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None):
     net.train()
     if scorer is not None:
         # Keep first-stage running statistics stable on small batches of correlated states.
@@ -35,14 +47,18 @@ def optimize(net, opt, data, args, rng, scorer=None):
     losses = []
     if scorer is not None:
         # Exactly one pass over every move from both sides, with a fixed update budget.
+        value_weights = torch.as_tensor(outcome_weights(data), device=device)
         groups = epoch_groups(len(data), args.updates, rng)
     else:
         groups = rng.integers(len(data), size=(args.updates, args.batch))
-    for group in groups:
+    # Distribute the current round's pairs over the existing optimizer steps.
+    pair_groups = np.array_split(pair_rng.permutation(len(pairs)), len(groups)) if pairs else None
+    for update, group in enumerate(groups):
         opt.zero_grad(set_to_none=True)
-        metrics = torch.zeros(5, device=device)
+        metrics = torch.zeros(6, device=device)
         for offset in range(0, len(group), args.batch):
-            batch = [data[i] for i in group[offset:offset+args.batch]]
+            indices = group[offset:offset+args.batch]
+            batch = [data[i] for i in indices]
             x, pi, z, margin = [torch.as_tensor(np.stack(col), device=device, dtype=torch.float32)
                       for col in zip(*batch)]
             # Apply the same dihedral symmetry to input and move target, preserving pass.
@@ -63,14 +79,23 @@ def optimize(net, opt, data, args, rng, scorer=None):
                 margin_loss = F.smooth_l1_loss(pred, margin/100.)
                 mae = (pred.detach()*100.-margin).abs().mean()
             policy = -(pi*F.log_softmax(logits, dim=1)).sum(1).mean()
-            value = F.mse_loss(v, z)
+            squared_error = (v - z).square()
+            if scorer is not None:
+                squared_error = squared_error * value_weights[indices]
+            value = squared_error.mean()
             entropy = move_entropy(logits, x)
             weight = len(batch)/len(group)
             loss = policy+value-(args.entropy if scorer is not None else 0.)*entropy
             if scorer is not None:
                 loss = loss + args.score_weight*margin_loss
             (loss*weight).backward()
-            metrics += torch.stack((policy.detach(), value.detach(), entropy.detach(), margin_loss.detach(), mae))*weight
+            metrics[:5] += torch.stack((policy.detach(), value.detach(), entropy.detach(), margin_loss.detach(), mae))*weight
+        if pair_groups is not None and len(pair_groups[update]):
+            examples = [pairs[i] for i in pair_groups[update]]
+            rank = pair_batch_loss(net, examples, pair_rng)
+            scale = len(examples) * len(groups) / len(pairs)
+            (args.rank_weight * rank * scale).backward()
+            metrics[5] = rank.detach() * scale
         torch.nn.utils.clip_grad_norm_(net.parameters(), 2.)
         if scorer is not None:
             torch.nn.utils.clip_grad_norm_(scorer.parameters(), 2.)
