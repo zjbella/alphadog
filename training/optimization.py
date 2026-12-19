@@ -10,8 +10,9 @@ from training.preference import pair_batch_loss
 
 def move_entropy(logits, x):
     # Entropy over playable board points only. Pass retains its supervised target.
+    p_cur = x.shape[-2] * x.shape[-1]
     allowed = (x[:, 6].flatten(1) > 0) & (x[:, 9].flatten(1) == 0)
-    masked = logits[:, :P].masked_fill(~allowed, -1e9)
+    masked = logits[:, :p_cur].masked_fill(~allowed, -1e9)
     logp = F.log_softmax(masked, dim=1)
     h = -(logp.exp()*logp).sum(1)
     return (h * allowed.any(1)).mean()
@@ -128,8 +129,10 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
                 t = t.rot90(k, (-2, -1))
                 return t.flip(-1) if flip else t
 
+            s = x.shape[-1]
+            p_cur = s * s
             x = symmetry(x).contiguous(memory_format=torch.channels_last)
-            pi = torch.cat((symmetry(pi[:, :P].reshape(-1, 19, 19)).flatten(1), pi[:, P:]), 1)
+            pi = torch.cat((symmetry(pi[:, :p_cur].reshape(-1, s, s)).flatten(1), pi[:, p_cur:]), 1)
             if owner is not None:
                 owner = symmetry(owner)
 

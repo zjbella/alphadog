@@ -16,7 +16,8 @@ def pack_round(data):
 def unpack_round(blob):
     with np.load(io.BytesIO(blob), allow_pickle=False) as packed:
         columns = [packed[key] for key in packed.files]
-    columns[0] = np.unpackbits(columns[0], count=19, axis=-1).astype(np.int8)
+    size = int(columns[0].shape[-2])
+    columns[0] = np.unpackbits(columns[0], count=size, axis=-1).astype(np.int8)
     return list(zip(*columns))
 
 

@@ -16,6 +16,11 @@ struct BoardCache {
     uint64_t tick = 0;
     int last_advanced = -1;
 
+    void clear() {
+        for (int i = 0; i < SLOTS; ++i) valid[i] = false;
+        last_advanced = -1;
+    }
+
     int find(const Board& b) {
         if (last_advanced >= 0 && valid[last_advanced] && fb[last_advanced].matches(b)) {
             stamp[last_advanced] = ++tick;
@@ -81,6 +86,26 @@ thread_local BoardCache tls_cache;
 }  // namespace
 
 extern "C" {
+
+void set_board_size(int size) {
+    if (size != 9 && size != 13 && size != 19) return;
+    if (active_board_size() != size) {
+        active_board_size() = size;
+        tls_cache.clear();
+    }
+}
+
+int get_board_size() {
+    return active_board_size();
+}
+
+int get_ply_limit() {
+    return active_ply_limit();
+}
+
+double get_komi() {
+    return active_komi();
+}
 
 // Input planes: own, enemy, last, ko, black, passed, legal, capture,
 // genuine friendly atari escape (>=2 post-move libs), likely eye, >=2 immediate liberties.

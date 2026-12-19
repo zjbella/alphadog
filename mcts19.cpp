@@ -29,12 +29,18 @@ constexpr int32_t COMPACT_NODE_THRESHOLD = 1024;
 constexpr size_t COMPACT_EDGE_THRESHOLD = 65536;
 
 inline float opening_bias_at(int a, bool is_open) {
+    const int S = active_board_size();
     const int r = a / 19;
     const int c = a % 19;
-    const int er = std::min(r, 18 - r);
-    const int ec = std::min(c, 18 - c);
+    if (r >= S || c >= S) return 0.0f;
+    const int er = std::min(r, S - 1 - r);
+    const int ec = std::min(c, S - 1 - c);
     const int near = std::min(er, ec);
     const int far = std::max(er, ec);
+    if (S == 9) {
+        // On 9x9, only lightly discourage 1st line; encourage immediate tactical fighting.
+        return (near == 0) ? -3.0f : 0.0f;
+    }
     if (near == 0) return -6.0f;
     if (near == 1) return -3.0f;
     if (!is_open) return 0.0f;
@@ -44,27 +50,32 @@ inline float opening_bias_at(int a, bool is_open) {
     return 0.0f;
 }
 
-// Soft layout guidance. Only quiet replies receive a local penalty.
+// Soft layout guidance: opening/anti-attach scaffolding is active only during guided cold-start
+// training (guide > 0). At inference (guide == 0), only the mathematically exact ladder solver
+// penalty is applied so strong neural networks are never forced to tenuki from early fights.
 struct Layout {
-    float opening, attachment, spread;
-    int last;
+    float opening, attachment;
 
-    Layout(int ply, int previous)
-        : opening(std::max(0.f, 1.f - float(ply) / OPENING_PLIES)),
-          attachment(std::max(0.f, 1.f - float(ply) / ANTI_ATTACH_PLIES)),
-          spread(std::max(0.f, std::min({1.f, (ply - 14) / 12.f, (SPREAD_END - ply) / float(SPREAD_END - 60)}))),
-          last(previous) {}
+    Layout(int ply, float guide) : opening(0.f), attachment(0.f) {
+        if (guide > 0.f) {
+            const int S = active_board_size();
+            const int open_plies = (S == 9) ? 6 : ((S == 13) ? 16 : OPENING_PLIES);
+            const int anti_plies = (S == 9) ? 0 : ((S == 13) ? 10 : ANTI_ATTACH_PLIES);
+            const float scale = std::min(1.f, guide);
+            if (ply < open_plies)
+                opening = scale * (1.f - float(ply) / float(open_plies));
+            if (anti_plies > 0 && ply < anti_plies)
+                attachment = scale * (1.f - float(ply) / float(anti_plies));
+        }
+    }
 
     float bias(int a, uint8_t flags, bool urgent) const {
-        const bool open = flags & TACT_OPEN_AREA;
-        float delta = opening > 0 ? opening * opening_bias_at(a, open) : 0.f;
-        if (!urgent && (flags & TACT_ADJ_ENEMY)) delta -= 2.5f * attachment;
-        if (spread > 0 && !urgent && !(flags & TACT_ATARI_ENEMY)) {
-            const int r = a / N, c = a % N;
-            const int edge = std::min({r, c, N - 1 - r, N - 1 - c});
-            if (open && edge >= 2 && edge <= 5) delta += 2.5f * spread;
-            if (last >= 0 && last < P && std::abs(r - last / N) <= 2 &&
-                std::abs(c - last % N) <= 2) delta -= 3.0f * spread;
+        float delta = 0.f;
+        if (opening > 0.f) {
+            delta += opening * opening_bias_at(a, (flags & TACT_OPEN_AREA) != 0);
+        }
+        if (attachment > 0.f && !urgent && (flags & TACT_ADJ_ENEMY)) {
+            delta -= 2.5f * attachment;
         }
         if (flags & TACT_LADDER_DEAD) delta -= 3.5f;
         return delta;
@@ -385,10 +396,10 @@ struct MCTSTree {
         int n_allowed = 0;
 
         bool any_board_move = false;
-        const Layout layout(leaf.ply, leaf.last);
-        const float mid_guide_scale = (leaf.ply < 16)
-            ? 0.0f
-            : (leaf.ply < 32 ? static_cast<float>(leaf.ply - 16) / 16.0f : 1.0f);
+        const int S = active_board_size();
+        const Layout layout(leaf.ply, guide);
+        const float mid_guide_scale = (S == 9) ? 1.0f
+            : ((leaf.ply < 16) ? 0.0f : (leaf.ply < 32 ? static_cast<float>(leaf.ply - 16) / 16.0f : 1.0f));
         if (!leaf.pass_to_win) {
             for (int a = 0; a < P; ++a) {
                 if (f_legal[a] && !f_eye[a]) {
@@ -411,7 +422,8 @@ struct MCTSTree {
             }
         }
 
-        const bool can_pass = (leaf.passes > 0) || !any_board_move || (leaf.ply >= 400);
+        const int pass_ply = std::min(400, (active_ply_limit() * 5) / 9);
+        const bool can_pass = (leaf.passes > 0) || !any_board_move || (leaf.ply >= pass_ply);
         if (can_pass) {
             allowed_actions[n_allowed] = static_cast<int16_t>(P);
             allowed_logits[n_allowed] = logits[P];
@@ -546,7 +558,7 @@ void layout_bias(const Board& board, float* out) {
     int8_t x[PLANES * P];
     uint8_t flags[P];
     fb.extract_features(x, flags);
-    const Layout layout(board.ply, board.last);
+    const Layout layout(board.ply, 0.0f);
     for (int a = 0; a < P; ++a)
         out[a] = layout.bias(a, flags[a], x[7 * P + a] || x[8 * P + a]);
 }

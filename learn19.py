@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from az19 import Net, OPENING_PLIES, load_net
+from az19 import Net, OPENING_PLIES, load_net, set_board_size
 from training.optimization import ema_step, optimize, ownership_head, score_head
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import evaluate, play
@@ -25,7 +25,9 @@ def arguments(argv=None):
         base = name == "stage1"
         p.add_argument("--device", choices=["cpu", "cuda"], default="cuda" if torch.cuda.is_available() else "cpu")
         p.add_argument("--threads", type=int, default=2)
-        p.add_argument("--sims", type=int, default=16)
+        p.add_argument("--board-size", type=int, choices=[9, 13, 19], default=19,
+                       help="棋盘尺寸（9/13/19），支持多尺寸课程学习")
+        p.add_argument("--sims", type=int, default=32 if name == "eval" else 48)
         if name == "eval":
             p.add_argument("--model", type=Path, default=Path("stage2/latest.pt"))
             p.add_argument("--against", type=Path, default=Path("models/best.pt"))
@@ -253,6 +255,7 @@ def train(a, device):
 
 if __name__ == "__main__":
     args = arguments()
+    set_board_size(args.board_size)
     torch.set_num_threads(args.threads)
     device = torch.device(args.device)
     if device.type == "cuda":

@@ -5,7 +5,7 @@ import numpy as np
 import torch
 from torch.nn import functional as F
 
-from az19 import Board, LIMIT, Node, OPENING_PLIES, P
+from az19 import Board, Node, OPENING_PLIES, P, get_board_size, get_ply_limit
 
 
 @dataclass(frozen=True)
@@ -42,17 +42,31 @@ def finish(boards, ema, rng):
     ema.eval()
     device = next(ema.parameters()).device
     active = [i for i, b in enumerate(boards) if not b.over]
+    cur_size = get_board_size()
     while active:
         # Index by the original pair, even after one branch terminates early.
         noise = rng.gumbel(size=(len(boards) // 2, P + 1)) if rng is not None else None
         pending = []
         for start in range(0, len(active), 128):
             ids = active[start:start + 128]
-            x = np.stack([boards[i].features() for i in ids])
-            inputs = torch.as_tensor(x, dtype=torch.float32, device=device)
+            x_full = np.stack([boards[i].features() for i in ids])
+            if cur_size == 19:
+                x_in = x_full
+            else:
+                x_in = np.ascontiguousarray(x_full[:, :, :cur_size, :cur_size])
+            inputs = torch.as_tensor(x_in, dtype=torch.float32, device=device)
             with torch.autocast("cuda", enabled=device.type == "cuda"):
                 logits, _ = ema(inputs.contiguous(memory_format=torch.channels_last))
-            for i, features, row in zip(ids, x, logits.float().cpu().numpy()):
+            logits_np = logits.float().cpu().numpy()
+            if cur_size < 19:
+                full_logits = np.full((len(ids), P + 1), -1e9, dtype=np.float32)
+                full_logits[:, P] = logits_np[:, cur_size * cur_size]
+                board_view = full_logits[:, :P].reshape(len(ids), 19, 19)
+                board_view[:, :cur_size, :cur_size] = logits_np[:, :cur_size * cur_size].reshape(
+                    len(ids), cur_size, cur_size
+                )
+                logits_np = full_logits
+            for i, features, row in zip(ids, x_full, logits_np):
                 node = Node(boards[i])
                 # expand masks illegal points and applies the shared opening rule.
                 node.expand(features, row, 0., False, None, 0.)
@@ -78,11 +92,13 @@ def compare(forks, ema, repeats=1, rng=None):
     boards = [f.board.child(a) for f in forks for _ in range(repeats)
               for a in (f.first, f.second)]
     finish(boards, ema, rng if repeats > 1 else None)
+    cur_size = get_board_size()
+    ply_limit = get_ply_limit()
     pairs = []
     for i, f in enumerate(forks):
         trials = boards[2*i*repeats:2*(i+1)*repeats]
         # Avoid partial estimates if any continuation was cut off.
-        if any(b.ply == LIMIT for b in trials):
+        if any(b.ply == ply_limit for b in trials):
             continue
         margins = np.array([b.score() for b in trials]).reshape(repeats, 2) * f.board.turn
         left, right = margins.mean(axis=0)
@@ -91,7 +107,12 @@ def compare(forks, ema, repeats=1, rng=None):
         if abs(gap) < 2 or support * 2 <= repeats:
             continue
         good, bad = (f.first, f.second) if gap > 0 else (f.second, f.first)
-        pairs.append((f.board.features(), good, bad, abs(gap)))
+        feats = f.board.features()
+        if cur_size < 19:
+            feats = np.ascontiguousarray(feats[:, :cur_size, :cur_size])
+            good = (good // 19) * cur_size + (good % 19)
+            bad = (bad // 19) * cur_size + (bad % 19)
+        pairs.append((feats, good, bad, abs(gap)))
     return pairs
 
 
@@ -107,7 +128,8 @@ def pair_batch_loss(net, examples, rng):
     device = next(net.parameters()).device
     x, good, bad, gap = [torch.as_tensor(np.stack(col), device=device)
                          for col in zip(*examples)]
-    order = torch.arange(P, device=device).reshape(19, 19)
+    s = x.shape[-1]
+    order = torch.arange(s * s, device=device).reshape(s, s)
     k = int(rng.integers(4))
     x, order = x.rot90(k, (-2, -1)), order.rot90(k)
     if rng.random() < .5:

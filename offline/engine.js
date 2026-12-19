@@ -239,51 +239,16 @@ function infer(x){
   return [logits,Math.tanh(linear(linear(avg,W.hidden,true),W.value)[0])]
 }
 
-function isOpen5x5(cells,i){
-  const r0=Math.floor(i/19), c0=i%19
-  const rMin=Math.max(0,r0-2), rMax=Math.min(18,r0+2)
-  const cMin=Math.max(0,c0-2), cMax=Math.min(18,c0+2)
-  for(let r=rMin;r<=rMax;r++)
-    for(let c=cMin;c<=cMax;c++)
-      if(cells[r*19+c])return false
-  return true
-}
-function safeAtari(b,i){
-  const gs=groups(b)
-  if(!around[i].some(j=>b.cells[j]===-b.turn && gs[j].liberties===2))return false
-  return groups(move(b,i))[i].liberties>=2
-}
 function expand(b){
   const deadLadder=new Uint8Array(P)
   const x=features(b,deadLadder), [p,value]=infer(x)
   const finish=b.passes && score(b)*b.turn>0
-  const antiPlies=W.anti_attach_plies||0
-  // Keep this schedule aligned with Layout::bias in mcts19.cpp.
-  const spread=Math.max(0,Math.min(1,(b.ply-14)/12,(112-b.ply)/52))
   let count=0
   for(let i=0;i<P;i++){
     if(finish || !x[6*P+i] || x[9*P+i])p[i]=-Infinity
     else{
       count++
-      if(b.ply<W.plies){
-        const scale=1-b.ply/W.plies
-        if(W.opening_edge && W.opening_open){
-          p[i]+=scale*(W.opening_edge[i]+(isOpen5x5(b.cells,i)?W.opening_open[i]:0))
-        }else{
-          p[i]+=scale*W.opening[i]
-        }
-      }
-      if(b.ply<antiPlies && !x[7*P+i] && !x[8*P+i]){
-        let adjEnemy=false
-        for(const j of around[i])if(b.cells[j]===-b.turn){adjEnemy=true;break}
-        if(adjEnemy)p[i]-=2.5*(1-b.ply/antiPlies)
-      }
-      if(spread>0 && !x[7*P+i] && !x[8*P+i]){
-        const r=Math.floor(i/19), c=i%19, edge=Math.min(r,c,18-r,18-c)
-        if(edge>=2 && edge<=5 && isOpen5x5(b.cells,i))p[i]+=2.5*spread
-        if(b.last<P && Math.abs(r-Math.floor(b.last/19))<=2 &&
-           Math.abs(c-b.last%19)<=2 && !safeAtari(b,i))p[i]-=3*spread
-      }
+      // Pure neural network prior + mathematically exact ladder solver (aligned with mcts19.cpp guide=0).
       if(deadLadder[i])p[i]-=3.5
     }
   }

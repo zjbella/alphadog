@@ -21,6 +21,21 @@ constexpr uint8_t TACT_OPEN_AREA   = 1 << 2;
 constexpr uint8_t TACT_ADJ_ENEMY   = 1 << 3;
 constexpr uint8_t TACT_LADDER_DEAD = 1 << 4;
 
+inline int& active_board_size() {
+    static int s = 19;
+    return s;
+}
+
+inline double active_komi() {
+    const int s = active_board_size();
+    return (s == 9) ? 5.5 : ((s == 13) ? 6.5 : 7.5);
+}
+
+inline int active_ply_limit() {
+    const int s = active_board_size();
+    return 2 * s * s;
+}
+
 // C ABI compatible board snapshot shared with Python ctypes.
 struct Board {
     int ply;
@@ -30,7 +45,7 @@ struct Board {
     int8_t cells[P];
 
     inline int turn() const { return (ply & 1) ? -1 : 1; }
-    inline bool over() const { return passes >= 2 || ply >= LIMIT; }
+    inline bool over() const { return passes >= 2 || ply >= active_ply_limit(); }
 };
 
 // 384-bit bitboard (6 x 64-bit words) covering all 361 intersections.
@@ -124,6 +139,7 @@ struct Bitboard {
 };
 
 struct Grid {
+    int board_size = 19;
     int around[P][4]{};
     int count[P]{};
     int diag[P][4]{};
@@ -134,29 +150,31 @@ struct Grid {
     Bitboard not_left_col{};
     Bitboard not_right_col{};
 
-    Grid() {
-        for (int a = 0; a < P; ++a) {
-            int y = a / N, x = a % N;
-            all_board.set(a);
-            if (x != 0) not_left_col.set(a);
-            if (x != N - 1) not_right_col.set(a);
-            if (y > 0) { around[a][count[a]++] = a - N; neighbor_bb[a].set(a - N); }
-            if (y < N - 1) { around[a][count[a]++] = a + N; neighbor_bb[a].set(a + N); }
-            if (x > 0) { around[a][count[a]++] = a - 1; neighbor_bb[a].set(a - 1); }
-            if (x < N - 1) { around[a][count[a]++] = a + 1; neighbor_bb[a].set(a + 1); }
-            for (int dy : {-1, 1}) {
-                for (int dx : {-1, 1}) {
-                    int ny = y + dy, nx = x + dx;
-                    if (ny >= 0 && ny < N && nx >= 0 && nx < N) {
-                        diag[a][diag_count[a]++] = ny * N + nx;
+    explicit Grid(int S = 19) : board_size(S) {
+        for (int y = 0; y < S; ++y) {
+            for (int x = 0; x < S; ++x) {
+                int a = y * N + x;
+                all_board.set(a);
+                if (x != 0) not_left_col.set(a);
+                if (x != S - 1) not_right_col.set(a);
+                if (y > 0) { around[a][count[a]++] = a - N; neighbor_bb[a].set(a - N); }
+                if (y < S - 1) { around[a][count[a]++] = a + N; neighbor_bb[a].set(a + N); }
+                if (x > 0) { around[a][count[a]++] = a - 1; neighbor_bb[a].set(a - 1); }
+                if (x < S - 1) { around[a][count[a]++] = a + 1; neighbor_bb[a].set(a + 1); }
+                for (int dy : {-1, 1}) {
+                    for (int dx : {-1, 1}) {
+                        int ny = y + dy, nx = x + dx;
+                        if (ny >= 0 && ny < S && nx >= 0 && nx < S) {
+                            diag[a][diag_count[a]++] = ny * N + nx;
+                        }
                     }
                 }
-            }
-            for (int dy = -2; dy <= 2; ++dy) {
-                for (int dx = -2; dx <= 2; ++dx) {
-                    int ny = y + dy, nx = x + dx;
-                    if (ny >= 0 && ny < N && nx >= 0 && nx < N) {
-                        radius2_bb[a].set(ny * N + nx);
+                for (int dy = -2; dy <= 2; ++dy) {
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        int ny = y + dy, nx = x + dx;
+                        if (ny >= 0 && ny < S && nx >= 0 && nx < S) {
+                            radius2_bb[a].set(ny * N + nx);
+                        }
                     }
                 }
             }
@@ -210,13 +228,19 @@ struct Grid {
                  | (s.w[5] << 19) | (s.w[4] >> 45)
                  | (s.w[5] >> 19)) & Bitboard::LAST_MASK;
 
+        if (board_size < N) {
+            out &= all_board;
+        }
         return out;
     }
 };
 
 inline const Grid& grid() {
-    static const Grid g;
-    return g;
+    static const Grid g19(19);
+    static const Grid g13(13);
+    static const Grid g9(9);
+    const int s = active_board_size();
+    return (s == 19) ? g19 : ((s == 13) ? g13 : g9);
 }
 
 // Incrementally maintained Go board:
@@ -243,7 +267,7 @@ struct FastBoard {
     int8_t group_color[P]{};
 
     inline int turn() const { return (ply & 1) ? -1 : 1; }
-    inline bool over() const { return passes >= 2 || ply >= LIMIT; }
+    inline bool over() const { return passes >= 2 || ply >= active_ply_limit(); }
 
     inline void reset() {
         ply = 0;
@@ -307,11 +331,15 @@ struct FastBoard {
         color_bb[1].clear_all();
         empty_bb.clear_all();
 
-        for (int a = 0; a < P; ++a) {
-            int8_t c = cells[a];
-            if (c > 0) color_bb[0].set(a);
-            else if (c < 0) color_bb[1].set(a);
-            else empty_bb.set(a);
+        const int S = g.board_size;
+        for (int y = 0; y < S; ++y) {
+            for (int x = 0; x < S; ++x) {
+                int a = y * N + x;
+                int8_t c = cells[a];
+                if (c > 0) color_bb[0].set(a);
+                else if (c < 0) color_bb[1].set(a);
+                else empty_bb.set(a);
+            }
         }
 
         for (int c_idx = 0; c_idx < 2; ++c_idx) {
@@ -371,8 +399,8 @@ struct FastBoard {
 
     inline bool is_legal(int a) const {
         if (a == P) return !over();
-        if (a < 0 || a >= P || over() || cells[a] != 0 || ko == a) return false;
         const Grid& g = grid();
+        if (a < 0 || a >= P || over() || !g.all_board.test(a) || cells[a] != 0 || ko == a) return false;
         int us = turn();
         for (int k = 0; k < g.count[a]; ++k) {
             int j = g.around[a][k];
@@ -587,7 +615,7 @@ struct FastBoard {
 
         int black_area = color_bb[0].count() + b_terr.count();
         int white_area = color_bb[1].count() + w_terr.count();
-        return static_cast<double>(black_area - white_area) - 7.5;
+        return static_cast<double>(black_area - white_area) - active_komi();
     }
 
     // Deterministic ladder solver (征子计算器):
@@ -728,9 +756,12 @@ struct FastBoard {
 
         Bitboard occupied = color_bb[0];
         occupied |= color_bb[1];
-        const bool compute_open = (tact != nullptr && ply < SPREAD_END);
+        const int S = g.board_size;
+        const bool compute_open = (tact != nullptr && ply < 32);
 
-        for (int a = 0; a < P; ++a) {
+        for (int r = 0; r < S; ++r) {
+            for (int c = 0; c < S; ++c) {
+                const int a = r * N + c;
             int8_t ca = cells[a];
             if (ca != 0) {
                 if (ca == us) x[a] = 1;
@@ -863,6 +894,7 @@ struct FastBoard {
                     if (dead_ladder) flags |= TACT_LADDER_DEAD;
                     tact[a] = flags;
                 }
+            }
             }
         }
     }

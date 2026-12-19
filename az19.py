@@ -6,7 +6,26 @@ import torch
 from torch import nn
 
 P, LIMIT, PLANES = 361, 722, 11
+BOARD_SIZE = 19
 lib = C.CDLL(str(Path(__file__).with_name("rules19.so").resolve()))
+
+
+def set_board_size(size):
+    """Switch active board size (9, 13, or 19) for multi-size curriculum training."""
+    global BOARD_SIZE
+    size = int(size)
+    if size not in (9, 13, 19):
+        raise ValueError("棋盘尺寸仅支持 9、13 或 19")
+    lib.set_board_size(size)
+    BOARD_SIZE = size
+
+
+def get_board_size():
+    return int(lib.get_board_size())
+
+
+def get_ply_limit():
+    return int(lib.get_ply_limit())
 
 
 class Board(C.Structure):
@@ -19,7 +38,7 @@ class Board(C.Structure):
 
     @property
     def over(self):
-        return self.passes >= 2 or self.ply >= LIMIT
+        return self.passes >= 2 or self.ply >= lib.get_ply_limit()
 
     @property
     def turn(self):
@@ -71,6 +90,14 @@ def replay_board(moves):
     return b, legal
 
 
+lib.set_board_size.argtypes = [C.c_int]
+lib.set_board_size.restype = None
+lib.get_board_size.argtypes = []
+lib.get_board_size.restype = C.c_int
+lib.get_ply_limit.argtypes = []
+lib.get_ply_limit.restype = C.c_int
+lib.get_komi.argtypes = []
+lib.get_komi.restype = C.c_double
 lib.features.argtypes = [C.POINTER(Board), C.c_void_p]
 lib.advance.argtypes = [C.POINTER(Board), C.c_int]
 lib.is_legal_move.argtypes = [C.POINTER(Board), C.c_int]
@@ -357,6 +384,7 @@ def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
     temp_f = float(temperature)
     use_cuda_amp = device.type == "cuda"
 
+    cur_size = int(lib.get_board_size())
     while not finished.all():
         n_pending = lib.mcts_select_batch(
             handle_arr, count, target_sims.ctypes.data, es_flag, db_flag,
@@ -366,12 +394,25 @@ def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
             if finished.all():
                 break
             continue
-        batch = torch.from_numpy(feat_buf[:n_pending]).to(
-            device, dtype=torch.float32, memory_format=torch.channels_last
-        )
+        if cur_size == 19:
+            batch = torch.from_numpy(feat_buf[:n_pending]).to(
+                device, dtype=torch.float32, memory_format=torch.channels_last
+            )
+        else:
+            sub = np.ascontiguousarray(feat_buf[:n_pending, :, :cur_size, :cur_size])
+            batch = torch.from_numpy(sub).to(
+                device, dtype=torch.float32, memory_format=torch.channels_last
+            )
         with torch.autocast("cuda", enabled=use_cuda_amp):
             logits, values = net(batch)
-        logits_np = np.ascontiguousarray(logits.float().cpu().numpy(), dtype=np.float32)
+        if cur_size == 19:
+            logits_np = np.ascontiguousarray(logits.float().cpu().numpy(), dtype=np.float32)
+        else:
+            raw_l = logits.float().cpu().numpy()
+            logits_np = np.full((n_pending, P + 1), -1e9, dtype=np.float32)
+            grid_l = logits_np[:, :P].reshape(n_pending, 19, 19)
+            grid_l[:, :cur_size, :cur_size] = raw_l[:, :cur_size * cur_size].reshape(n_pending, cur_size, cur_size)
+            logits_np[:, P] = raw_l[:, cur_size * cur_size]
         values_np = np.ascontiguousarray(values.float().cpu().numpy(), dtype=np.float32)
         lib.mcts_expand_batch(
             handle_arr, feat_buf.ctypes.data, logits_np.ctypes.data, values_np.ctypes.data,

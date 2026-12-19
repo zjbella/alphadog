@@ -3,7 +3,10 @@ import time
 
 import numpy as np
 
-from az19 import Board, MCTSTree, P, LIMIT, search as _default_search, best_action
+from az19 import (
+    Board, MCTSTree, P, LIMIT, get_board_size, get_ply_limit,
+    search as _default_search, best_action,
+)
 from training.preference import sample_forks
 
 search = _default_search
@@ -32,26 +35,26 @@ def choose_move(ply, pi, visits, prior, rng, training, epsilon, values=None):
     return greedy
 
 
-def _corner_candidates(quadrant):
+def _corner_candidates(quadrant, size=19):
     """Classic Go opening points (star, komoku, san-san, mokuhazushi) in one corner quadrant."""
-    base = ((3, 3), (2, 3), (3, 2), (2, 2), (3, 4), (4, 3))
+    base = ((3, 3), (2, 3), (3, 2), (2, 2)) if size < 19 else ((3, 3), (2, 3), (3, 2), (2, 2), (3, 4), (4, 3))
     flip_r = bool(quadrant & 2)
     flip_c = bool(quadrant & 1)
     pts = []
     for r, c in base:
-        rr = 18 - r if flip_r else r
-        cc = 18 - c if flip_c else c
+        rr = (size - 1) - r if flip_r else r
+        cc = (size - 1) - c if flip_c else c
         pts.append(rr * 19 + cc)
     return pts
 
 
-def _sample_corner_opening(rng):
+def _sample_corner_opening(rng, size=19):
     """Sample a realistic 2- or 4-move opening occupying distinct empty corners."""
     n_moves = 4 if rng.random() < 0.7 else 2
     quads = rng.permutation(4)[:n_moves]
     b = Board.start()
     for q in quads:
-        pts = _corner_candidates(int(q))
+        pts = _corner_candidates(int(q), size)
         a = int(pts[int(rng.integers(len(pts)))])
         b = b.child(a, checked=False)
     return b
@@ -61,13 +64,15 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
          forks=None, forks_per_game=0, fork_rng=None, fast_sims=0, full_prob=1.0,
          opening_seed_prob=0.0):
     """One synchronized batch with per-actor MCTS tree reuse, PCR, and ownership labels."""
+    cur_size = get_board_size()
+    ply_limit = get_ply_limit()
     boards = [Board.start() for _ in range(games)]
-    if training and opening_seed_prob > 0.0 and rng is not None:
+    if training and cur_size >= 13 and opening_seed_prob > 0.0 and rng is not None:
         # Pair-seed half the games with balanced distinct-corner openings so the network
         # sees real whole-board fuseki while keeping empty-board starts for the remaining games.
         for i in range(0, games, 2):
             if rng.random() < opening_seed_prob:
-                seeded = _sample_corner_opening(rng)
+                seeded = _sample_corner_opening(rng, cur_size)
                 boards[i] = seeded
                 if i + 1 < games:
                     boards[i + 1] = Board.from_buffer_copy(seeded)
@@ -153,16 +158,26 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
             else:
                 # Only learn policy from lagged EMA moves when EMA actually won the game.
                 p_weight = 0.5 if not primary_won else 0.0
-            # The same terminal result provides win, margin, and 361-point ownership labels.
+            # The same terminal result provides win, margin, and SxS ownership labels.
+            feats = board.features()
+            if cur_size == 19:
+                x_out = feats
+                pi_out = pi.astype(np.float32, copy=False)
+                own_out = (owner * board.turn).astype(np.int8)
+            else:
+                x_out = np.ascontiguousarray(feats[:, :cur_size, :cur_size])
+                pi_board = pi[:P].reshape(19, 19)[:cur_size, :cur_size].ravel()
+                pi_out = np.concatenate((pi_board, pi[P:])).astype(np.float32, copy=False)
+                own_out = np.ascontiguousarray((owner[:cur_size, :cur_size] * board.turn).astype(np.int8))
             samples.append((
-                board.features(),
-                pi.astype(np.float32, copy=False),
+                x_out,
+                pi_out,
                 np.float32(board.turn * np.sign(score)),
                 np.float32(board.turn * score),
-                (owner * board.turn).astype(np.int8),
+                own_out,
                 np.float32(p_weight),
             ))
-    return samples, np.asarray(margins), sum(b.ply == LIMIT for b in boards)
+    return samples, np.asarray(margins), sum(b.ply == ply_limit for b in boards)
 
 
 def evaluate(net, other, args):
