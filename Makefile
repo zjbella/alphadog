@@ -2,8 +2,8 @@ CXXFLAGS ?= -O3 -march=native -std=c++17 -Wall -Wextra
 PYTHON ?= python3
 DEVICE ?= cpu
 
-rules19.so: rules19.cpp
-	$(CXX) $(CXXFLAGS) -fPIC -shared $< -o $@.tmp
+rules19.so: rules19.cpp mcts19.cpp board19.hpp
+	$(CXX) $(CXXFLAGS) -fPIC -shared rules19.cpp mcts19.cpp -o $@.tmp
 	mv $@.tmp $@
 
 .PHONY: test serve evaluate clean

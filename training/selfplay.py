@@ -1,9 +1,9 @@
-"""Run games for training and paired, color-swapped evaluation."""
+"""Run games for training and paired, color-swapped evaluation with MCTS tree reuse."""
 import time
 
 import numpy as np
 
-from az19 import Board, P, LIMIT, search, best_action
+from az19 import Board, MCTSTree, P, LIMIT, search, best_action
 
 
 def choose_move(ply, pi, visits, prior, rng, training, epsilon):
@@ -19,7 +19,7 @@ def choose_move(ply, pi, visits, prior, rng, training, epsilon):
 
 
 def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., epsilon=0.):
-    """One synchronized batch. Opponent stays frozen for every game in this batch."""
+    """One synchronized batch with per-actor MCTS tree reuse and early stopping."""
     boards = [Board.start() for _ in range(games)]
     if not training:
         # Each pair starts from the same four legal opening moves, with colors swapped.
@@ -30,22 +30,49 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
             boards[i] = boards[i+1] = b
     histories = [[] for _ in boards]
     sides = [1 if i%2 == 0 else -1 for i in range(games)]
-    while any(not b.over for b in boards):
-        groups = {}
-        for i, b in enumerate(boards):
-            if not b.over:
-                actor = net if other is None or b.turn == sides[i] else other
-                groups.setdefault(actor, []).append(i)
-        for actor, ids in groups.items():
-            results = search([boards[i] for i in ids], actor, sims, rng, training, guide, temperature)
-            for i, (pi, _, visits, prior) in zip(ids, results):
-                b = boards[i]
-                # Include both colors: even if the learner loses every game,
-                # each trajectory supplies alternating win/loss targets.
-                if training:
-                    histories[i].append((b.features(), pi, b.turn))
-                a = choose_move(b.ply, pi, visits, prior, rng, training, epsilon)
-                boards[i] = b.child(a, checked=False)
+
+    # Maintain one pure C++ MCTS tree per (actor, game) so distinct networks never share values.
+    distinct_actors = other is not None and other is not net
+    trees_primary = [MCTSTree() for _ in range(games)]
+    trees_other = [MCTSTree() for _ in range(games)] if distinct_actors else None
+    for i, b in enumerate(boards):
+        trees_primary[i].sync(b)
+        if trees_other is not None:
+            trees_other[i].sync(b)
+
+    try:
+        while any(not b.over for b in boards):
+            groups = {}
+            for i, b in enumerate(boards):
+                if not b.over:
+                    actor = net if other is None or b.turn == sides[i] else other
+                    groups.setdefault(actor, []).append(i)
+            for actor, ids in groups.items():
+                actor_trees = trees_primary if (not distinct_actors or actor is net) else trees_other
+                sub_trees = [actor_trees[i] for i in ids]
+                # Pass extra arguments positionally for compatibility with unit test mocks.
+                results = search(
+                    [boards[i] for i in ids], actor, sims, rng, training, guide, temperature,
+                    sub_trees, not training, training
+                )
+                for i, (pi, _, visits, prior) in zip(ids, results):
+                    b = boards[i]
+                    # Include both colors: even if the learner loses every game,
+                    # each trajectory supplies alternating win/loss targets.
+                    if training:
+                        histories[i].append((b.features(), pi, b.turn))
+                    a = choose_move(b.ply, pi, visits, prior, rng, training, epsilon)
+                    boards[i] = b.child(a, checked=False)
+                    trees_primary[i].advance(a)
+                    if trees_other is not None:
+                        trees_other[i].advance(a)
+    finally:
+        for t in trees_primary:
+            t.close()
+        if trees_other is not None:
+            for t in trees_other:
+                t.close()
+
     samples, margins = [], []
     for i, b in enumerate(boards):
         if training:

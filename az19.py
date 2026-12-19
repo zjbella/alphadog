@@ -1,4 +1,4 @@
-""" 19x19 neural MCTS. Each search batches leaves across independent boards."""
+"""19x19 neural MCTS with C++ bitboard rules, linear node pool, tree reuse, and early stopping."""
 import ctypes as C
 from pathlib import Path
 import numpy as np
@@ -38,21 +38,121 @@ class Board(C.Structure):
         lib.features(self, x.ctypes.data)
         return x
 
+    def is_legal(self, a):
+        return bool(lib.is_legal_move(self, int(a)))
+
+    def legal_mask(self):
+        out = np.empty(P, dtype=np.int8)
+        lib.legal_mask(self, out.ctypes.data)
+        return out
+
     def child(self, a, checked=True):
-        if not 0 <= a <= P or self.over or (checked and a != P and not self.features()[6].flat[a]):
+        if not 0 <= a <= P or self.over or (checked and a != P and not lib.is_legal_move(self, int(a))):
             raise ValueError("非法落子")
         b = Board.from_buffer_copy(self)
         lib.advance(b, int(a))
         return b
 
 
+def replay_board(moves):
+    """Validate and replay a move sequence in one incremental C++ call."""
+    count = len(moves)
+    arr = (C.c_int * count)(*moves) if count else None
+    b = Board.start()
+    legal = np.empty(P, dtype=np.int8)
+    ok = lib.replay_moves(arr, count, C.byref(b), legal.ctypes.data)
+    if not ok:
+        raise ValueError("非法落子")
+    return b, legal
+
+
 lib.features.argtypes = [C.POINTER(Board), C.c_void_p]
 lib.advance.argtypes = [C.POINTER(Board), C.c_int]
-lib.features.restype = lib.advance.restype = None
+lib.is_legal_move.argtypes = [C.POINTER(Board), C.c_int]
+lib.legal_mask.argtypes = [C.POINTER(Board), C.c_void_p]
+lib.features.restype = lib.advance.restype = lib.legal_mask.restype = None
+lib.is_legal_move.restype = C.c_int
 lib.margin.argtypes = [C.POINTER(Board)]
 lib.margin.restype = C.c_double
 lib.area_score.argtypes = [C.POINTER(Board), C.c_void_p]
 lib.area_score.restype = C.c_double
+lib.replay_moves.argtypes = [C.POINTER(C.c_int), C.c_int, C.POINTER(Board), C.c_void_p]
+lib.replay_moves.restype = C.c_int
+
+lib.mcts_tree_create.argtypes = [C.c_int]
+lib.mcts_tree_create.restype = C.c_void_p
+lib.mcts_tree_destroy.argtypes = [C.c_void_p]
+lib.mcts_tree_destroy.restype = None
+lib.mcts_tree_sync.argtypes = [C.c_void_p, C.POINTER(Board)]
+lib.mcts_tree_sync.restype = None
+lib.mcts_tree_advance.argtypes = [C.c_void_p, C.c_int]
+lib.mcts_tree_advance.restype = C.c_int
+lib.mcts_tree_root_visits.argtypes = [C.c_void_p]
+lib.mcts_tree_root_visits.restype = C.c_int
+lib.mcts_tree_pool_size.argtypes = [C.c_void_p]
+lib.mcts_tree_pool_size.restype = C.c_int
+
+lib.mcts_prepare_batch.argtypes = [
+    C.POINTER(C.c_void_p), C.POINTER(Board), C.c_int, C.c_int, C.c_float, C.c_uint64
+]
+lib.mcts_prepare_batch.restype = None
+
+lib.mcts_select_batch.argtypes = [
+    C.POINTER(C.c_void_p), C.c_int, C.c_int, C.c_int, C.c_int,
+    C.c_void_p, C.c_void_p, C.c_void_p
+]
+lib.mcts_select_batch.restype = C.c_int
+
+lib.mcts_expand_batch.argtypes = [
+    C.POINTER(C.c_void_p), C.c_void_p, C.c_void_p, C.c_void_p, C.c_int,
+    C.c_float, C.c_int, C.c_float, C.c_int, C.c_int, C.c_int, C.c_void_p, C.c_void_p
+]
+lib.mcts_expand_batch.restype = None
+
+lib.mcts_read_roots.argtypes = [
+    C.POINTER(C.c_void_p), C.c_int, C.c_void_p, C.c_void_p, C.c_void_p
+]
+lib.mcts_read_roots.restype = None
+
+
+class MCTSTree:
+    """Handle to a C++ MCTS tree with linear node pool and subtree reuse."""
+    __slots__ = ("_handle",)
+
+    def __init__(self, max_nodes=200000):
+        self._handle = lib.mcts_tree_create(int(max_nodes))
+
+    def sync(self, board):
+        lib.mcts_tree_sync(self._handle, C.byref(board))
+
+    def advance(self, action):
+        return bool(lib.mcts_tree_advance(self._handle, int(action)))
+
+    @property
+    def root_visits(self):
+        return int(lib.mcts_tree_root_visits(self._handle))
+
+    @property
+    def pool_size(self):
+        return int(lib.mcts_tree_pool_size(self._handle))
+
+    def close(self):
+        h = getattr(self, "_handle", None)
+        if h:
+            self._handle = None
+            lib.mcts_tree_destroy(h)
+
+    def __del__(self):
+        self.close()
+
+
+_SCRATCH_TREES = []
+
+
+def _acquire_scratch_trees(n):
+    while len(_SCRATCH_TREES) < n:
+        _SCRATCH_TREES.append(MCTSTree())
+    return _SCRATCH_TREES[:n]
 
 
 class Residual(nn.Module):
@@ -94,6 +194,7 @@ def load_net(path, device):
 
 
 class Node:
+    """Reference Python node kept for direct unit testing."""
     def __init__(self, board):
         self.board = board
         self.children = {}
@@ -110,7 +211,7 @@ class Node:
         if b.passes and b.score()*b.turn > 0:
             allowed[:P] = False
         if guide:
-            logits[:P] += guide*(3.5*f[7]+1.6*f[8]+.65*f[10])
+            logits[:P] += guide*(3.5*f[7]+1.8*f[8]+.65*f[10])
         if noise:
             logits /= temperature
         logits[~allowed] = -np.inf
@@ -140,37 +241,75 @@ class Node:
 
 
 @torch.inference_mode()
-def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.):
+def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
+           trees=None, early_stop=False, dynamic_budget=False):
     if not boards or sims < 1 or any(b.over for b in boards):
         raise ValueError("搜索需要未终局棋盘和正模拟次数")
     net.eval()
     device = next(net.parameters()).device
-    roots = [Node(b) for b in boards]
-    for iteration in range(sims+1):
-        pending, paths, inputs = [], [], []
-        for root in roots:
-            leaf, path = root, []
-            while leaf.prior is not None:
-                a, child = leaf.select()
-                path.append((leaf, a))
-                leaf = child
-            if leaf.board.over:
-                backup(path, float(np.sign(leaf.board.score())*leaf.board.turn))
-            else:
-                pending.append(leaf)
-                paths.append(path)
-                inputs.append(leaf.board.features())
-        if not pending:
+    count = len(boards)
+
+    if trees is None:
+        use_trees = _acquire_scratch_trees(count)
+        # Force fresh roots when caller does not supply persistent trees.
+        empty_sentinel = Board(-1, -1, P, 0)
+        for t in use_trees:
+            t.sync(empty_sentinel)
+    else:
+        if len(trees) != count:
+            raise ValueError("trees 数量必须与 boards 一致")
+        use_trees = trees
+
+    handle_arr = (C.c_void_p * count)(*(t._handle for t in use_trees))
+    board_arr = (Board * count)(*boards)
+    seed = int(rng.integers(0, (1 << 63) - 1)) if rng is not None else 0
+
+    lib.mcts_prepare_batch(handle_arr, board_arr, count, int(bool(noise)), float(temperature), seed)
+
+    feat_buf = np.empty((count, PLANES, 19, 19), dtype=np.int8)
+    done_sims = np.zeros(count, dtype=np.int32)
+    finished = np.zeros(count, dtype=np.uint8)
+    es_flag = int(bool(early_stop))
+    db_flag = int(bool(dynamic_budget))
+    noise_flag = int(bool(noise))
+    guide_f = float(guide)
+    temp_f = float(temperature)
+    use_cuda_amp = device.type == "cuda"
+
+    while not finished.all():
+        n_pending = lib.mcts_select_batch(
+            handle_arr, count, int(sims), es_flag, db_flag,
+            done_sims.ctypes.data, finished.ctypes.data, feat_buf.ctypes.data
+        )
+        if n_pending == 0:
+            if finished.all():
+                break
             continue
-        batch = torch.from_numpy(np.stack(inputs)).to(device, dtype=torch.float32,
-                                                       memory_format=torch.channels_last)
-        with torch.autocast("cuda", enabled=device.type == "cuda"):
+        batch = torch.from_numpy(feat_buf[:n_pending]).to(
+            device, dtype=torch.float32, memory_format=torch.channels_last
+        )
+        with torch.autocast("cuda", enabled=use_cuda_amp):
             logits, values = net(batch)
-        out = torch.cat((logits, values[:, None]), 1).float().cpu().numpy()
-        for leaf, path, x, row in zip(pending, paths, inputs, out):
-            leaf.expand(x, row[:-1], guide, noise and iteration == 0, rng, float(row[-1]), temperature)
-            backup(path, float(row[-1]))
-    return [(root.n/sims, root.w, root.n, root.prior) for root in roots]
+        logits_np = np.ascontiguousarray(logits.float().cpu().numpy(), dtype=np.float32)
+        values_np = np.ascontiguousarray(values.float().cpu().numpy(), dtype=np.float32)
+        lib.mcts_expand_batch(
+            handle_arr, feat_buf.ctypes.data, logits_np.ctypes.data, values_np.ctypes.data,
+            n_pending, guide_f, noise_flag, temp_f, int(sims), es_flag, db_flag,
+            done_sims.ctypes.data, finished.ctypes.data
+        )
+
+    out_w = np.empty((count, P + 1), dtype=np.float32)
+    out_n = np.empty((count, P + 1), dtype=np.float32)
+    out_p = np.empty((count, P + 1), dtype=np.float32)
+    lib.mcts_read_roots(handle_arr, count, out_w.ctypes.data, out_n.ctypes.data, out_p.ctypes.data)
+
+    results = []
+    for i in range(count):
+        n = out_n[i]
+        total = float(n.sum())
+        pi = n / total if total > 0.0 else out_p[i].copy()
+        results.append((pi, out_w[i], n, out_p[i]))
+    return results
 
 
 def backup(path, value):
@@ -180,6 +319,7 @@ def backup(path, value):
         node.n[a] += 1
         node.total += 1
         node.sum_value += value
+
 
 def best_action(visits, prior):
     # Prior breaks ties without changing the actual policy training targets.

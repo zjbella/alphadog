@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from az19 import Board, Net, Node, backup, search, best_action, P, LIMIT
+from az19 import Board, MCTSTree, Net, Node, backup, replay_board, search, best_action, P, LIMIT
 from learn19 import arguments, initialize, load, load_net, save, train
 from training.optimization import ema_step, epoch_groups, move_entropy, optimize, score_head
 from training.replay import pack_round, unpack_round, with_replay
@@ -63,6 +63,34 @@ class Rules(unittest.TestCase):
             end.child(3)
         b.ply = LIMIT-1
         self.assertTrue(b.child(P).over)
+
+    def test_bitboard_incremental_and_replay(self):
+        moves = [180, 181, 161, 162, 199, 182, 180+18]
+        b = Board.start()
+        for a in moves:
+            self.assertTrue(b.is_legal(a))
+            b = b.child(a)
+        b_rep, legal = replay_board(moves)
+        self.assertEqual(bytes(b.cells), bytes(b_rep.cells))
+        self.assertEqual(b.ply, b_rep.ply)
+        np.testing.assert_array_equal(legal, b.legal_mask())
+        np.testing.assert_array_equal(legal, b.features()[6].flat)
+        with self.assertRaises(ValueError):
+            replay_board([180, 180])
+
+    def test_refined_true_escape_feature(self):
+        # Corner black stone at (0,0)=0 surrounded by white at (0,1)=1; only liberty is (1,0)=19.
+        # Case 1: (1,0)=19 has two empty neighbors (1,1)=20 and (2,0)=38 -> genuine escape (plane 8 == 1).
+        b = Board.start()
+        b.cells[0] = 1
+        b.cells[1] = -1
+        f = b.features()
+        self.assertEqual(f[8].flat[19], 1)
+        # Case 2: white also occupies (1,1)=20 -> playing (1,0)=19 leaves only 1 liberty (2,0)=38 -> self-atari, NOT genuine escape (plane 8 == 0).
+        b.cells[20] = -1
+        f2 = b.features()
+        self.assertEqual(f2[6].flat[19], 1)
+        self.assertEqual(f2[8].flat[19], 0)
 
 
 class Neural(unittest.TestCase):
@@ -182,6 +210,44 @@ class Neural(unittest.TestCase):
         self.assertEqual(results[1][0][P], 1)
         self.assertEqual(results[1][1][P], 8)
         self.assertEqual(best_action(np.array([1, 1, 0]), np.array([.1, .2, .7])), 1)
+
+    def test_tree_reuse_and_early_stop(self):
+        torch.manual_seed(0)
+        net = Net(8, 1).eval()
+        b = Board.start().child(180)
+        t = MCTSTree()
+        t.sync(b)
+        r1 = search([b], net, 32, np.random.default_rng(1), trees=[t])[0]
+        a = best_action(r1[2], r1[3])
+        expected_reused = int(r1[2][a])
+        self.assertGreater(expected_reused, 0)
+        self.assertTrue(t.advance(a))
+        # Advancing to a visited child preserves its subtree (node already expanded or visited).
+        b2 = b.child(a)
+        r_full = search([b2], net, 24, np.random.default_rng(2), early_stop=False)[0]
+        r_es = search([b2], net, 24, np.random.default_rng(2), early_stop=True)[0]
+        self.assertEqual(best_action(r_full[2], r_full[3]), best_action(r_es[2], r_es[3]))
+        self.assertLessEqual(r_es[2].sum(), r_full[2].sum())
+        # Forced pass-to-win stops in 1 simulation when early_stop=True.
+        win_pass = Board.start().child(P)
+        r_pw = search([win_pass], net, 16, np.random.default_rng(3), early_stop=True)[0]
+        self.assertEqual(r_pw[2].sum(), 1)
+        self.assertEqual(r_pw[0][P], 1.0)
+        t.close()
+
+    def test_tactical_soft_prior_not_hard_prune(self):
+        # Black stone at 0 in atari from white at 1; white at 20 makes 19 a self-atari.
+        # Soft prior should penalize 19 relative to guide=0, but keep prior > 0 (never hard prune).
+        torch.manual_seed(1)
+        net = Net(8, 1).eval()
+        b = Board.start()
+        b.cells[0] = 1
+        b.cells[1] = -1
+        b.cells[20] = -1
+        p0 = search([b], net, 1, np.random.default_rng(0), guide=0.0)[0][3]
+        p1 = search([b], net, 1, np.random.default_rng(0), guide=1.0)[0][3]
+        self.assertGreater(p1[19], 0.0)
+        self.assertLess(p1[19], p0[19])
 
     def test_ema_and_ui(self):
         live, ema = Net(8, 1), Net(8, 1)
