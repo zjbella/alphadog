@@ -1,11 +1,17 @@
 """Policy/value training, auxiliary score & ownership heads, and EMA."""
 import numpy as np
 import torch
-from torch import nn
 from torch.nn import functional as F
 
 from az19 import P
 from training.preference import pair_batch_loss
+
+
+def drop_last_move(x, plies, rng):
+    """Mask the last-action plane independently on each draw, including replay."""
+    rates = np.where(plies < 30, .70, np.where(plies < 100, .40, .15))
+    mask = torch.as_tensor(rng.random(len(plies)) < rates, device=x.device)
+    x[mask, 2] = 0
 
 
 def move_entropy(logits, x):
@@ -21,31 +27,6 @@ def epoch_groups(size, updates, rng):
     return np.array_split(rng.permutation(size), min(size, updates))
 
 
-class ScoreHead(nn.Module):
-    """Auxiliary margin head using both mean and max spatial pooling."""
-    def __init__(self, channels):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(2 * channels, 32),
-            nn.ReLU(),
-            nn.Linear(32, 1),
-        )
-
-    def forward(self, features):
-        mean_pool = features.mean(dim=(2, 3))
-        max_pool = features.amax(dim=(2, 3))
-        return self.net(torch.cat((mean_pool, max_pool), dim=1))
-
-
-def score_head(channels):
-    return ScoreHead(channels)
-
-
-def ownership_head(channels):
-    """Auxiliary 19x19 per-intersection territory ownership head (training only)."""
-    return nn.Conv2d(channels, 1, 1)
-
-
 def outcome_weights(data):
     """Reduce color shortcuts in value learning, keeping both sides of a game together."""
     black_won = np.fromiter(((row[0][4, 0, 0] > 0) == (row[2] > 0) for row in data),
@@ -57,11 +38,9 @@ def outcome_weights(data):
     return (sample / sample.mean()).astype(np.float32)
 
 
-def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
-             owner_head=None, freeze_bn=None, entropy_weight=None):
+def optimize(net, opt, data, args, rng, pairs=(), pair_rng=None,
+             freeze_bn=True, entropy_weight=None):
     net.train()
-    if freeze_bn is None:
-        freeze_bn = scorer is not None
     if freeze_bn:
         # Keep first-stage running statistics stable on correlated states.
         for layer in net.modules():
@@ -69,7 +48,6 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
                 layer.eval()
     device = next(net.parameters()).device
     has_rich = len(data[0]) >= 6
-    use_aux = scorer is not None or owner_head is not None
     ent_w = (getattr(args, "entropy", 0.0) if entropy_weight is None else float(entropy_weight))
     score_w = getattr(args, "score_weight", 0.0)
     own_w = getattr(args, "ownership_weight", 0.0)
@@ -110,8 +88,10 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
             if has_rich:
                 x, pi, z, margin, owner, pw = [
                     torch.as_tensor(np.stack(col), device=device, dtype=torch.float32)
-                    for col in zip(*batch)
+                    for col in zip(*(row[:6] for row in batch))
                 ]
+                if len(batch[0]) >= 7:
+                    drop_last_move(x, np.asarray([row[6] for row in batch]), rng)
             else:
                 x, pi, z, margin = [
                     torch.as_tensor(np.stack(col), device=device, dtype=torch.float32)
@@ -133,19 +113,13 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
             if owner is not None:
                 owner = symmetry(owner)
 
-            if use_aux:
-                logits, v, features = net(x, return_features=True)
-            else:
-                logits, v = net(x)
-                features = None
-
-            margin_loss = mae = own_loss = logits.new_zeros(())
-            if scorer is not None:
-                pred = scorer(features).flatten()
-                margin_loss = F.smooth_l1_loss(pred, margin / 100.)
-                mae = (pred.detach() * 100. - margin).abs().mean()
-            if owner_head is not None and owner is not None:
-                own_pred = torch.tanh(owner_head(features).squeeze(1))
+            logits, v, features = net(x, return_features=True)
+            pred = net.score(features).flatten()
+            margin_loss = F.smooth_l1_loss(pred, margin / 100.)
+            mae = (pred.detach() * 100. - margin).abs().mean()
+            own_loss = logits.new_zeros(())
+            if owner is not None:
+                own_pred = torch.tanh(net.owner(features).squeeze(1))
                 own_loss = F.mse_loss(own_pred, owner)
 
             per_policy = -(pi * F.log_softmax(logits, dim=1)).sum(1)
@@ -160,10 +134,8 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
             weight = len(batch) / len(group)
 
             loss = policy_term + weight * (value_scale * value - ent_w * entropy)
-            if scorer is not None:
-                loss = loss + weight * score_w * margin_loss
-            if owner_head is not None and owner is not None:
-                loss = loss + weight * own_w * own_loss
+            loss = loss + weight * score_w * margin_loss
+            loss = loss + weight * own_w * own_loss
             loss.backward()
 
             metrics[0] += policy_term.detach()
@@ -179,10 +151,6 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
             metrics[5] = rank.detach()
 
         torch.nn.utils.clip_grad_norm_(net.parameters(), 2.)
-        if scorer is not None:
-            torch.nn.utils.clip_grad_norm_(scorer.parameters(), 2.)
-        if owner_head is not None:
-            torch.nn.utils.clip_grad_norm_(owner_head.parameters(), 2.)
         opt.step()
         losses.append(metrics)
     return torch.stack(losses).mean(0).tolist()

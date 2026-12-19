@@ -75,6 +75,25 @@ struct PendingLeaf {
 
 struct MCTSTree {
     FastBoard root_board;
+    bool opening_bonus = true;
+    bool force_root = false;
+    int global_visits = 0;
+    std::vector<int32_t> sampled_edges;
+
+    // Uniform partial shuffle, independent of policy, visits and Dirichlet noise.
+    void sample_root(int budget, std::mt19937_64& rng) {
+        sampled_edges.clear();
+        const MCTSNode& r = nodes[root_idx];
+        for (int i = r.first_edge; i < r.first_edge + r.num_edges; ++i)
+            if (edges[i].action != P) sampled_edges.push_back(i);
+        const int n = static_cast<int>(sampled_edges.size());
+        const int k = std::min({budget, global_visits, n});
+        for (int i = 0; i < k; ++i) {
+            int j = std::uniform_int_distribution<int>(i, n - 1)(rng);
+            std::swap(sampled_edges[i], sampled_edges[j]);
+        }
+        sampled_edges.resize(k);
+    }
     int32_t root_idx = 0;
     int32_t max_nodes = DEFAULT_MAX_NODES;
     std::vector<MCTSNode> nodes;
@@ -216,7 +235,7 @@ struct MCTSTree {
         float noise_buf[ACTIONS];
         float sum = 0.0f;
         for (int k = 0; k < r.num_edges; ++k) {
-            float g = gamma_dist(rng);
+            float g = base_p[k] > 0 ? gamma_dist(rng) : 0.0f;
             noise_buf[k] = g;
             sum += g;
         }
@@ -270,14 +289,22 @@ struct MCTSTree {
             const int32_t end_e = u.first_edge + u.num_edges;
             for (int32_t ei = u.first_edge; ei < end_e; ++ei) {
                 const MCTSEdge& e = edges[ei];
+                if (e.prior == 0) continue;
                 const float q = (e.n > 0) ? e.q : untried;
-                const float s = q + explore * e.prior / (1.0f + static_cast<float>(e.n));
+                // Only noisy training roots. Require one natural visit before forcing.
+                const bool force = force_root && u_idx == root_idx && e.n > 0 &&
+                    float(e.n) * e.n < 2.0f * e.prior * u.total;
+                const float s = (force ? 10000.0f : 0.0f) + q + explore * e.prior / (1.0f + static_cast<float>(e.n));
                 if (s > best_score) {
                     best_score = s;
                     best_e = ei;
                 }
             }
 
+            if (u_idx == root_idx && !sampled_edges.empty()) {
+                best_e = sampled_edges.back();
+                sampled_edges.pop_back();
+            }
             MCTSEdge& chosen = edges[best_e];
             cur_board.play(chosen.action);
             path.emplace_back(u_idx, best_e);
@@ -353,13 +380,13 @@ struct MCTSTree {
         int n_allowed = 0;
 
         bool any_board_move = false;
-        const float opening_scale = (leaf.ply < OPENING_PLIES)
+        const float opening_scale = (opening_bonus && leaf.ply < OPENING_PLIES)
             ? (1.0f - static_cast<float>(leaf.ply) / static_cast<float>(OPENING_PLIES))
             : 0.0f;
         if (!leaf.pass_to_win) {
             for (int a = 0; a < P; ++a) {
-                if (f_legal[a] && !f_eye[a]) {
-                    any_board_move = true;
+                if (f_legal[a] && (!f_eye[a] || global_visits > 0)) {
+                    any_board_move |= !f_eye[a];
                     float l = logits[a];
                     if (opening_scale > 0.0f) {
                         l += opening_scale * opening_bias_at(a);
@@ -374,7 +401,8 @@ struct MCTSTree {
                         l += guide * bonus;
                     }
                     allowed_actions[n_allowed] = static_cast<int16_t>(a);
-                    allowed_logits[n_allowed] = l;
+                    // Include legal eye fills for uniform probing only.
+                    allowed_logits[n_allowed] = f_eye[a] ? -INFINITY : l;
                     n_allowed++;
                 }
             }
@@ -439,6 +467,7 @@ struct MCTSTree {
             return true;
         }
 
+        if (done_sims < global_visits) return false;
         const int rem = target_sims - done_sims;
 
         // Safe exact early stop for argmax play (eval / web):
@@ -545,11 +574,15 @@ void mcts_prepare_batch(
     int count,
     const int* noise_flags,
     float temperature,
-    uint64_t seed
+    uint64_t seed, int opening_bonus, int global_visits
 ) {
     tls_batch.rng.seed(seed);
     for (int i = 0; i < count; ++i) {
         auto* t = static_cast<MCTSTree*>(handles[i]);
+        t->sampled_edges.clear();
+        t->global_visits = global_visits;
+        t->opening_bonus = opening_bonus != 0;
+        t->force_root = noise_flags[i] != 0;
         t->sync_board(boards[i]);
         MCTSNode& r = t->nodes[t->root_idx];
         if (r.expanded) {
@@ -589,6 +622,8 @@ int mcts_select_batch(
             continue;
         }
 
+        if (root_was_expanded && done_sims[i] == 0 && t->global_visits > 0)
+            t->sample_root(target_sims[i], tls_batch.rng);
         PendingLeaf leaf;
         int8_t* feat_dst = out_features + static_cast<size_t>(num_pending) * PLANES * P;
         int need_eval = t->select_leaf(i, feat_dst, leaf);

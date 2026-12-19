@@ -3,7 +3,7 @@ import time
 
 import numpy as np
 
-from az19 import Board, MCTSTree, P, LIMIT, search as _default_search, best_action
+from az19 import Board, MCTSTree, P, LIMIT, endgame_action, search as _default_search, best_action
 from training.preference import sample_forks
 
 search = _default_search
@@ -32,8 +32,28 @@ def choose_move(ply, pi, visits, prior, rng, training, epsilon, values=None):
     return greedy
 
 
+def prune_policy(w, visits, prior):
+    """Remove up to the forced quota without making a rival outscore the leader."""
+    n = visits.copy()
+    leader = best_action(n, prior)
+    total = n.sum()
+    if total <= 0:
+        return prior.copy()
+    u = 1.5 * np.sqrt(1 + total) * prior
+    q = np.divide(w, n, out=np.zeros_like(w), where=n > 0)
+    threshold = q[leader] + u[leader] / (1 + n[leader])
+    quota = np.maximum(1, np.ceil(np.sqrt(2 * prior * total)))
+    for i in np.flatnonzero(n):
+        if i == leader:
+            continue
+        floor = max(0, n[i] - quota[i])
+        while n[i] > floor and q[i] + u[i] / n[i] < threshold:
+            n[i] -= 1
+    return n / n.sum()
+
+
 def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., epsilon=0.,
-         forks=None, forks_per_game=0, fork_rng=None, fast_sims=0, full_prob=1.0):
+         forks=None, forks_per_game=0, fork_rng=None, fast_sims=0, full_prob=1.0, global_visits=4):
     """One synchronized batch with per-actor MCTS tree reuse, PCR, and ownership labels."""
     boards = [Board.start() for _ in range(games)]
     histories = [[] for _ in boards]
@@ -70,7 +90,8 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
                 if search is _default_search:
                     results = search(
                         [boards[i] for i in ids], actor, move_sims, rng, move_noise, guide,
-                        temperature, sub_trees, not training, training
+                        temperature, sub_trees, not training, training,
+                        global_visits=global_visits if training else min(4, sims // 4),
                     )
                 else:
                     results = search(
@@ -82,8 +103,14 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
                     # Include both colors: even if the learner loses every game,
                     # each trajectory supplies alternating win/loss/ownership targets.
                     if training:
-                        histories[i].append((b, pi, is_full, is_primary))
+                        target = prune_policy(w, visits, prior) if is_full else pi
+                        histories[i].append((b, target, is_full, is_primary))
                     a = choose_move(b.ply, pi, visits, prior, rng, training, epsilon, w)
+                    chosen = endgame_action(b, actor, a, visits, prior)
+                    if training and a != chosen:
+                        target.fill(0)
+                        target[chosen] = 1
+                    a = chosen
                     boards[i] = b.child(a, checked=False)
                     trees_primary[i].advance(a)
                     if trees_other is not None:
@@ -123,7 +150,7 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
                 np.float32(board.turn * np.sign(score)),
                 np.float32(board.turn * score),
                 (owner * board.turn).astype(np.int8),
-                np.float32(p_weight),
+                np.float32(p_weight), np.int16(board.ply),
             ))
     return samples, np.asarray(margins), sum(b.ply == LIMIT for b in boards)
 

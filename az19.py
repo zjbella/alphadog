@@ -93,7 +93,7 @@ lib.mcts_tree_pool_size.argtypes = [C.c_void_p]
 lib.mcts_tree_pool_size.restype = C.c_int
 
 lib.mcts_prepare_batch.argtypes = [
-    C.POINTER(C.c_void_p), C.POINTER(Board), C.c_int, C.c_void_p, C.c_float, C.c_uint64
+    C.POINTER(C.c_void_p), C.POINTER(Board), C.c_int, C.c_void_p, C.c_float, C.c_uint64, C.c_int, C.c_int
 ]
 lib.mcts_prepare_batch.restype = None
 
@@ -155,26 +155,55 @@ def _acquire_scratch_trees(n):
     return _SCRATCH_TREES[:n]
 
 
+class ScoreHead(nn.Module):
+    """Margin head using both mean and max spatial pooling."""
+    def __init__(self, channels):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(2 * channels, 32),
+            nn.ReLU(),
+            nn.Linear(32, 1),
+        )
+
+    def forward(self, features):
+        mean_pool = features.mean(dim=(2, 3))
+        max_pool = features.amax(dim=(2, 3))
+        return self.net(torch.cat((mean_pool, max_pool), dim=1))
+
+
 class Residual(nn.Module):
-    def __init__(self, c):
+    def __init__(self, c, global_pool=False):
         super().__init__()
         self.body = nn.Sequential(nn.Conv2d(c, c, 3, padding=1, bias=False), nn.BatchNorm2d(c),
                                   nn.ReLU(), nn.Conv2d(c, c, 3, padding=1, bias=False), nn.BatchNorm2d(c))
 
+        self.context = nn.Linear(2*c, c) if global_pool else None
+        if self.context is not None:
+            nn.init.zeros_(self.context.weight)
+            nn.init.zeros_(self.context.bias)
+
     def forward(self, x):
-        return torch.relu(x + self.body(x))
+        h = self.body[2](self.body[1](self.body[0](x)))
+        if self.context is not None:
+            stats = torch.cat((h.mean((2, 3)), h.amax((2, 3))), dim=1)
+            h = h + self.context(stats)[:, :, None, None]
+        return torch.relu(x + self.body[4](self.body[3](h)))
 
 
 class Net(nn.Module):
-    def __init__(self, channels=64, blocks=4):
+    def __init__(self, channels=64, blocks=6):
         super().__init__()
         c = channels
         self.config = (channels, blocks)
         self.trunk = nn.Sequential(nn.Conv2d(PLANES, c, 3, padding=1, bias=False),
-                                   nn.BatchNorm2d(c), nn.ReLU(), *[Residual(c) for _ in range(blocks)])
+                                   nn.BatchNorm2d(c), nn.ReLU(), *[Residual(c, i % 2 == 1) for i in range(blocks)])
         self.policy = nn.Conv2d(c, 1, 1)
         self.skip = nn.Linear(c, 1)
         self.value = nn.Sequential(nn.Linear(c, 32), nn.ReLU(), nn.Linear(32, 1), nn.Tanh())
+
+        self.score = ScoreHead(c)
+        self.owner = nn.Conv2d(c, 1, 1)
+        self.opening_bonus = True
 
     def forward(self, x, return_features=False):
         h = self.trunk(x)
@@ -190,6 +219,7 @@ def load_net(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=True)
     model = Net(*ck["config"])
     model.load_state_dict(ck["net"])
+    model.opening_bonus = ck.get("stage") == "stage1"
     model.checkpoint_step = ck.get("step")
     return model.to(device, memory_format=torch.channels_last).eval()
 
@@ -217,7 +247,7 @@ class Node:
         self.raw_prior = None
         self.explored_prior = 0.0
 
-    def expand(self, x, logits, guide, noise, rng, value, temperature=1.):
+    def expand(self, x, logits, guide, noise, rng, value, temperature=1., opening_bonus=True):
         self.fpu = value
         b = self.board
         f = x.reshape(PLANES, P)
@@ -228,7 +258,7 @@ class Node:
         if b.passes and b.score()*b.turn > 0:
             allowed[:P] = False
         # Same prior for both colors and all opponents. Never force a move.
-        if b.ply < OPENING_PLIES:
+        if opening_bonus and b.ply < OPENING_PLIES:
             logits[:P] += (1 - b.ply / OPENING_PLIES) * OPENING_BIAS
         if guide:
             logits[:P] += guide*(3.5*f[7]+1.8*f[8]+.65*f[10])
@@ -274,7 +304,7 @@ class Node:
 
 @torch.inference_mode()
 def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
-           trees=None, early_stop=False, dynamic_budget=False):
+           trees=None, early_stop=False, dynamic_budget=False, global_visits=0):
     count = len(boards)
     if not boards or any(b.over for b in boards):
         raise ValueError("搜索需要未终局棋盘和正模拟次数")
@@ -311,7 +341,8 @@ def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
     seed = int(rng.integers(0, (1 << 63) - 1)) if rng is not None else 0
 
     lib.mcts_prepare_batch(
-        handle_arr, board_arr, count, noise_arr.ctypes.data, float(temperature), seed
+        handle_arr, board_arr, count, noise_arr.ctypes.data, float(temperature), seed,
+        int(net.opening_bonus), int(global_visits)
     )
 
     feat_buf = np.empty((count, PLANES, 19, 19), dtype=np.int8)
@@ -336,7 +367,9 @@ def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
             device, dtype=torch.float32, memory_format=torch.channels_last
         )
         with torch.autocast("cuda", enabled=use_cuda_amp):
-            logits, values = net(batch)
+            logits, values, h = net(batch, return_features=True)
+            # Score predicts margin / 100 from the leaf player's perspective.
+            values = .95 * values + .05 * torch.tanh(5 * net.score(h).flatten())
         logits_np = np.ascontiguousarray(logits.float().cpu().numpy(), dtype=np.float32)
         values_np = np.ascontiguousarray(values.float().cpu().numpy(), dtype=np.float32)
         lib.mcts_expand_batch(
@@ -373,3 +406,28 @@ def backup(path, value):
 def best_action(visits, prior):
     # Prior breaks ties without changing the actual policy training targets.
     return int(np.where(visits == visits.max(), prior, -1.).argmax())
+
+
+@torch.inference_mode()
+def endgame_action(board, net, action, visits, prior):
+    """Compare the leading board move with pass after move 400, in mover coordinates."""
+    if board.ply < 400 or board.passes or board.ply >= LIMIT - 1:
+        return action
+    candidate = best_action(visits[:P], prior[:P])
+    if prior[candidate] <= 0:
+        return P
+    positions = [board, board.child(candidate), board.child(P)]
+    x = torch.as_tensor(np.stack([b.features() for b in positions]),
+                        device=next(net.parameters()).device, dtype=torch.float32)
+    h = net.trunk(x.contiguous(memory_format=torch.channels_last))
+    _, move, passed = (100 * net.score(h).flatten()).tolist()
+    own = net.owner(h).tanh()
+    confidence = own[0].abs().mean().item()
+    drift = (own[0] + own[1]).abs().mean().item()
+    # Both successor scores are from the opponent's perspective.
+    gain = passed - move
+    if confidence >= .85 and drift <= .035 and gain <= .5:
+        return P
+    if action == P and gain > .5 and visits[candidate] > 0:
+        return candidate
+    return action

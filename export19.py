@@ -29,10 +29,14 @@ def weights(checkpoint):
 
     return {
         "step": checkpoint["step"],
-        "plies": OPENING_PLIES,
+        "plies": OPENING_PLIES if checkpoint.get("stage") == "stage1" else 0,
         "opening": encode(OPENING_BIAS),
         "stem": conv(model.trunk, 0),
-        "blocks": [[conv(block.body, 0), conv(block.body, 3)] for block in model.trunk[3:]],
+        "blocks": [[conv(block.body, 0), conv(block.body, 3),
+                    layer(block.context) if block.context is not None else None]
+                   for block in model.trunk[3:]],
+        "score": [layer(model.score.net[0]), layer(model.score.net[2])],
+        "owner": layer(model.owner),
         "policy": layer(model.policy),
         "skip": layer(model.skip),
         "hidden": layer(model.value[0]),
@@ -52,7 +56,7 @@ def export(source, target):
         script += (ROOT / "offline" / module).read_text(encoding="utf-8") + "\n"
     client = (ROOT / "offline/client.js").read_text(encoding="utf-8")
     client = client.replace("/*ENGINE*/", json.dumps(script, ensure_ascii=False))
-    html = (ROOT / "index.html").read_text(encoding="utf-8")
+    html = (ROOT / "board.tmpl").read_text(encoding="utf-8")
     start = html.index("// BEGIN TRANSPORT")
     end = html.index("// END TRANSPORT", start)
     html = html[:start] + client + html[end:]
@@ -64,7 +68,7 @@ def export(source, target):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, default=ROOT / "models/best.pt")
-    parser.add_argument("--out", type=Path, default=ROOT / "alphadog-best.html")
+    parser.add_argument("--model", type=Path, default=ROOT / "stage2/latest.pt")
+    parser.add_argument("--out", type=Path, default=ROOT / "alphadog.html")
     args = parser.parse_args()
     export(args.model, args.out)

@@ -1,4 +1,4 @@
-// Runs inside a dedicated worker. Only the policy and value network is exported.
+// Runs inside a dedicated worker.
 const P = 361, PASS = P
 const around = Array.from({length:P}, (_,i) => [
   i>=19 ? i-19 : -1, i<342 ? i+19 : -1,
@@ -94,7 +94,7 @@ function features(b){
     }
     x[6*P+i]=empty>0 || connected || capture
     x[7*P+i]=capture
-    x[8*P+i]=escape
+    x[8*P+i]=escape && x[6*P+i] && (empty>=2 || groups(move(b,i))[i].liberties>=2)
     x[9*P+i]=eye
     x[10*P+i]=empty>=2
   }
@@ -111,22 +111,64 @@ function linear(x,layer,relu=false){
   }
   return y
 }
-function infer(x){
-  let h=conv(x,W.stem)
-  for(const [layer1,layer2] of W.blocks)h=conv(conv(h,layer1),layer2,h)
-  const logits=new Float32Array(P+1).fill(W.policy[1][0])
-  const avg=new Float32Array(h.length/P)
-  for(let c=0;c<avg.length;c++){
-    let sum=0
+function pool(h){
+  const channels=h.length/P, stats=new Float32Array(2*channels)
+  for(let c=0;c<channels;c++){
+    let sum=0, max=-Infinity
     for(let i=0;i<P;i++){
-      const a=h[c*P+i]
-      sum+=a
-      logits[i]+=a*W.policy[0][c]
+      const v=h[c*P+i]
+      sum+=v
+      max=Math.max(max,v)
     }
-    avg[c]=sum/P
+    stats[c]=sum/P
+    stats[c+channels]=max
   }
+  return stats
+}
+function pointwise(h,[w,b]){
+  const out=new Float32Array(P).fill(b[0])
+  for(let c=0;c<w.length;c++)
+    for(let i=0;i<P;i++)out[i]+=h[c*P+i]*w[c]
+  return out
+}
+function infer(x,withOwner=false){
+  let h=conv(x,W.stem)
+  for(const [layer1,layer2,context] of W.blocks){
+    const mid=conv(h,layer1)
+    if(context){
+      const bias=linear(pool(mid),context)
+      for(let c=0;c<bias.length;c++)
+        for(let i=0;i<P;i++)mid[c*P+i]+=bias[c]
+    }
+    h=conv(mid,layer2,h)
+  }
+  const stats=pool(h), avg=stats.subarray(0,stats.length/2)
+  const logits=new Float32Array(P+1)
+  logits.set(pointwise(h,W.policy))
   logits[P]=linear(avg,W.skip)[0]
-  return [logits,Math.tanh(linear(linear(avg,W.hidden,true),W.value)[0])]
+  const win=Math.tanh(linear(linear(avg,W.hidden,true),W.value)[0])
+  const margin=100*linear(linear(stats,W.score[0],true),W.score[1])[0]
+  const owner=withOwner?pointwise(h,W.owner).map(Math.tanh):null
+  return [logits,.95*win+.05*Math.tanh(margin/20),margin,owner]
+}
+
+function endgameAction(root,action){
+  const b=root.b
+  if(b.ply<400 || b.passes || b.ply>=721)return action
+  let a=0
+  for(let i=1;i<P;i++)if(root.n[i]>root.n[a] ||
+    (root.n[i]===root.n[a] && root.p[i]>root.p[a]))a=i
+  if(!root.p[a])return PASS
+  const own=infer(features(b),true)[3]
+  const [,,margin,next]=infer(features(move(b,a)),true)
+  const gain=infer(features(move(b,PASS)))[2]-margin
+  let confidence=0, drift=0
+  for(let i=0;i<P;i++){
+    confidence+=Math.abs(own[i])
+    drift+=Math.abs(own[i]+next[i])
+  }
+  if(confidence/P>=.85 && drift/P<=.035 && gain<=.5)return PASS
+  return action===PASS && gain>.5 && root.n[a]>0?a:action
 }
 
 function expand(b){
@@ -147,7 +189,7 @@ function expand(b){
   for(let i=0;i<=P;i++)p[i]/=total
   return {b,p,value,n:new Uint16Array(P+1),w:new Float32Array(P+1),children:[],total:0,sum:0}
 }
-function simulate(node){
+function simulate(node,forced=-1){
   let best=-Infinity, a=0
   const fpu=node.total?node.sum/node.total:node.value
   const exploration=2*Math.sqrt(1+node.total)
@@ -157,6 +199,7 @@ function simulate(node){
     const u=q+exploration*node.p[i]/(1+n)
     if(u>best){best=u;a=i}
   }
+  if(forced>=0)a=forced
   let v
   if(node.children[a])v=-simulate(node.children[a])
   else{
@@ -173,6 +216,30 @@ function simulate(node){
   node.sum+=v
   return v
 }
+// Reproducible partial shuffle of legal board moves, independent of prior.
+function globalCandidates(b,sims){
+  if(b.passes && score(b)*b.turn>0)return []
+  const x=features(b), legal=[]
+  let seed=b.ply+1
+  for(let i=0;i<P;i++){
+    seed=(Math.imul(seed,31)+b.cells[i]+1)>>>0
+    if(x[6*P+i])legal.push(i)
+  }
+  const k=Math.min(4,Math.floor(sims/4),legal.length)
+  for(let i=0;i<k;i++){
+    seed=(Math.imul(seed,1664525)+1013904223)>>>0
+    const j=i+Math.floor((seed/4294967296)*(legal.length-i))
+    const tmp=legal[i]
+    legal[i]=legal[j]
+    legal[j]=tmp
+  }
+  return legal.slice(0,k)
+}
+function searchRoot(b,sims){
+  const root=expand(b), forced=globalCandidates(b,sims)
+  for(let i=0;i<sims;i++)simulate(root,forced[i])
+  return root
+}
 function play({moves,sims}){
   let b=start(), visits=0, rate=0
   for(const a of moves){
@@ -181,13 +248,13 @@ function play({moves,sims}){
     b=move(b,a)
   }
   if(sims && !over(b)){
-    const root=expand(b)
-    for(let i=0;i<sims;i++)simulate(root)
+    const root=searchRoot(b,sims)
     let a=0
     for(let i=1;i<=P;i++)if(root.n[i]>root.n[a] ||
       (root.n[i]===root.n[a] && root.p[i]>root.p[a]))a=i
+    a=endgameAction(root,a)
     visits=root.n[a]
-    rate=(root.w[a]/visits+1)/2
+    rate=visits?(root.w[a]/visits+1)/2:.5
     b=move(b,a)
     moves=moves.concat(a)
   }

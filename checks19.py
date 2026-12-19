@@ -10,7 +10,7 @@ import torch
 from az19 import Board, MCTSTree, Net, Node, backup, replay_board, search, best_action, P, LIMIT
 from learn19 import arguments, initialize, load, load_net, save, step_schedule, train
 from training.optimization import (
-    ema_step, epoch_groups, move_entropy, optimize, ownership_head, score_head, outcome_weights
+    ema_step, epoch_groups, move_entropy, optimize, outcome_weights
 )
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import choose_move, play
@@ -145,7 +145,8 @@ class Neural(unittest.TestCase):
             data, _, _ = play(object(), object(), 2, 1, np.random.default_rng(123))
         self.assertEqual([z for _, _, z, *_ in data], [-1, 1, -1, 1])
         self.assertEqual([int(x[4, 0, 0]) for x, *_ in data], [1, 0, 1, 0])
-        self.assertEqual(len(data[0]), 6)
+        self.assertEqual(len(data[0]), 7)
+        self.assertEqual([row[6] for row in data], [0, 1, 0, 1])
         self.assertEqual(data[0][4].shape, (19, 19))
 
     def test_replay_preserves_targets(self):
@@ -192,10 +193,8 @@ class Neural(unittest.TestCase):
         def record(module, inputs):
             seen.extend(inputs[0][:, 0, 0, 0].int().tolist())
         hook = net.register_forward_pre_hook(record)
-        head = score_head(8)
-        opt.add_param_group(dict(params=head.parameters()))
         args = Namespace(batch=2, updates=3, entropy=.06, score_weight=.2)
-        optimize(net, opt, data, args, np.random.default_rng(0), head)
+        optimize(net, opt, data, args, np.random.default_rng(0))
         hook.remove()
         self.assertEqual(sorted(seen), list(range(17)))
         self.assertEqual(int(opt.state[net.policy.weight]["step"]), 3)
@@ -209,6 +208,85 @@ class Neural(unittest.TestCase):
         self.assertEqual(a, 0)
         backup([(root, a)], -.95)
         self.assertEqual(root.select()[0], 1)
+
+    def test_global_context_and_stage2_opening(self):
+        from az19 import Residual
+        block = Residual(2, True).eval()
+        with torch.no_grad():
+            for conv in (block.body[0], block.body[3]):
+                conv.weight.fill_(.1)
+            block.context.weight.fill_(.1)
+            x = torch.zeros(1, 2, 19, 19)
+            x[0, 0, 0, 0] = 1
+            self.assertGreater(block(x)[0, 0, -1, -1].item(), 0)
+            net = Net(8, 2)
+            net.policy.weight.zero_()
+            net.opening_bonus = False
+            _, _, _, prior = search([Board.start()], net, 4, np.random.default_rng(4))[0]
+            np.testing.assert_allclose(prior[:P], 1/P, atol=1e-6)
+
+    def test_pruning_preserves_search_and_leader(self):
+        from training.selfplay import prune_policy
+        n = np.array([20., 2., 1.])
+        pi = prune_policy(np.array([16., -2., .8]), n, np.array([.8, .1, .1]))
+        np.testing.assert_array_equal(n, [20, 2, 1])
+        self.assertEqual(pi[1], 0)
+        self.assertGreater(pi[2], 0)
+        self.assertAlmostEqual(pi.sum(), 1.)
+        self.assertEqual(pi.argmax(), 0)
+
+    def test_score_and_endgame(self):
+        from az19 import endgame_action
+        net = Net(8, 2).eval()
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.score.net[-1].bias.fill_(.2)
+        b = Board.start()
+        _, w, n, prior = search([b], net, 1, np.random.default_rng(4))[0]
+        self.assertAlmostEqual(w.sum(), -.05*np.tanh(1.), places=6)
+        a = best_action(n, prior)
+        b.ply = 400
+        self.assertEqual(endgame_action(b, net, a, n, prior), a)
+        # Saturated opposite-perspective ownership, identical predicted scores.
+        with patch.object(net.owner, "forward", return_value=torch.tensor([5., -5., -5.])[:, None, None, None]):
+            self.assertEqual(endgame_action(b, net, a, n, prior), P)
+            b.ply = 398
+            self.assertEqual(endgame_action(b, net, a, n, prior), a)
+
+    def test_last_move_dropout(self):
+        from training.optimization import drop_last_move
+        # The same random draws give different masks at the two boundaries.
+        x = torch.ones(6, 11, 19, 19)
+        draws = np.array([.69, .40, .39, .15, .14, .80])
+        rng = unittest.mock.Mock()
+        rng.random.return_value = draws
+        drop_last_move(x, np.array([29, 30, 99, 100, 101, 1]), rng)
+        self.assertEqual(x[:, 2, 0, 0].tolist(), [0, 1, 0, 1, 0, 1])
+        self.assertTrue(x[:, :2].all() and x[:, 3:].all())
+
+    def test_global_visits_respect_budget_and_legality(self):
+        net = Net(8, 1)
+        board = Board.start().child(288)
+        def draw(seed, k=4, sims=4):
+            return search([board], net, sims, np.random.default_rng(seed),
+                          global_visits=k)[0][2]
+        n = draw(10)
+        self.assertEqual(n.sum(), 4)
+        self.assertEqual(np.count_nonzero(n), 4)
+        self.assertEqual(n[288] + n[P], 0)
+        np.testing.assert_array_equal(draw(10), n)
+        self.assertFalse(np.array_equal(draw(11), n))
+        self.assertEqual(draw(11, 4, 16).sum(), 16)
+        self.assertEqual(draw(12, 4, 2).sum(), 2)
+        # Every legal location, including a legal eye fill, is eligible.
+        board = Board.start()
+        for a in (1, 350, 19, 351):
+            board = board.child(a)
+        self.assertTrue(board.features()[9, 0, 0])
+        legal = board.legal_mask()
+        all_moves = int(legal.sum())
+        np.testing.assert_array_equal(draw(12, all_moves, all_moves)[:P], legal)
 
     def test_exploration(self):
         rng = np.random.default_rng(9)
@@ -248,9 +326,7 @@ class Neural(unittest.TestCase):
 
     def test_ownership_head_and_policy_mask(self):
         net = Net(8, 1)
-        scorer = score_head(8)
-        owner = ownership_head(8)
-        opt = torch.optim.AdamW(list(net.parameters()) + list(scorer.parameters()) + list(owner.parameters()), lr=1e-2)
+        opt = torch.optim.AdamW(net.parameters(), lr=1e-2)
         x = Board.start().features()
         pi = np.zeros(P+1, dtype=np.float32)
         pi[180] = 1.0
@@ -259,7 +335,7 @@ class Neural(unittest.TestCase):
         data = [(x, pi, np.float32(1.0), np.float32(10.0), own_map, np.float32(1.0 if i % 2 == 0 else 0.0))
                 for i in range(8)]
         args = Namespace(batch=4, updates=2, entropy=0.01, score_weight=0.2, ownership_weight=1.5, rank_weight=0.0)
-        metrics = optimize(net, opt, data, args, np.random.default_rng(0), scorer, owner_head=owner, freeze_bn=False)
+        metrics = optimize(net, opt, data, args, np.random.default_rng(0), freeze_bn=False)
         self.assertEqual(len(metrics), 7)
         self.assertGreater(metrics[0], 0.0)
         self.assertGreater(metrics[6], 0.0)
@@ -366,11 +442,11 @@ class Training(unittest.TestCase):
             expand_network(Net(8, 1), state)
         with self.assertRaises(ValueError):
             expand_network(large, dict(state, stage="stage2"))
-        self.assertEqual(Net().config, (64, 4))
+        self.assertEqual(Net().config, (64, 6))
         self.assertEqual(arguments(["stage2"]).rollouts, 3)
-        self.assertEqual(arguments(["stage1"]).sims, 48)
-        self.assertEqual(arguments(["stage2"]).sims, 48)
-        self.assertEqual(arguments(["eval"]).sims, 32)
+        self.assertEqual(arguments(["stage1"]).sims, 16)
+        self.assertEqual(arguments(["stage2"]).sims, 16)
+        self.assertEqual(arguments(["eval"]).sims, 16)
         # Verify stage2 guide anneals to 0 and stays 0 when extended beyond anneal_rounds.
         a2 = arguments(["stage2"])
         lr1, g1, e1 = step_schedule(1, a2, True)
@@ -410,19 +486,19 @@ class Training(unittest.TestCase):
             train(first, cpu)
             path = first.out/"base.pt"
             base = load(path)
-            self.assertIn("ownership_head", base)
-            self.assertIn("score_head", base)
+            self.assertIn("owner.weight", base["net"])
+            self.assertIn("score.net.0.weight", base["net"])
 
             def second(folder, rounds, *flags):
                 return config("stage2", folder, rounds, "--base", str(path), *flags)
 
             args = second("whole", 5)
-            _, _, net, opt, ema, head, own_head, ck = initialize(args, cpu)
+            _, _, net, opt, ema, ck = initialize(args, cpu)
             self.assertIsNone(ck)
             torch.testing.assert_close(net.state_dict(), base["net"])
             torch.testing.assert_close(ema.state_dict(), base["net"])
-            torch.testing.assert_close(head.state_dict(), base["score_head"])
-            torch.testing.assert_close(own_head.state_dict(), base["ownership_head"])
+            self.assertFalse(net.opening_bonus)
+            self.assertFalse(ema.opening_bonus)
             self.assertFalse(any(p.requires_grad for p in ema.parameters()))
             # Stage 2 starts with fresh AdamW moments for the new loss/lr schedule.
             self.assertEqual(opt.state_dict()["state"], {})
@@ -435,7 +511,7 @@ class Training(unittest.TestCase):
             train(second("split", 5, "--resume"), cpu)
             full = load(args.out/"latest.pt")
             restored = load(Path(root)/"split/latest.pt")
-            for key in ("net", "ema", "score_head", "ownership_head", "optimizer"):
+            for key in ("net", "ema", "optimizer"):
                 torch.testing.assert_close(full[key], restored[key], rtol=0, atol=0)
             self.assertEqual(restored["step"], 5)
             self.assertEqual(restored["replay"], full["replay"])

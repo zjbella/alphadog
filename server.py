@@ -20,7 +20,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path != "/":
             return self.send_error(404)
-        self.reply((ROOT/"index.html").read_bytes(), "text/html")
+        self.reply((ROOT/"board.tmpl").read_bytes(), "text/html")
 
     def do_POST(self):
         if self.path != "/play" or self.headers.get_content_type() != "application/json":
@@ -39,7 +39,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", "--run19", type=Path, default=ROOT / "models/best.pt",
+    parser.add_argument("--model", "--run19", type=Path, default=ROOT / "stage2/latest.pt",
                         help="模型文件或训练目录")
     args = parser.parse_args()
     game = NeuralGame(args.model)

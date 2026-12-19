@@ -1,4 +1,4 @@
-"""In-process HTTP tests. Cover both the release model and a temporary network."""
+"""In-process HTTP tests. Use temporary weights for all tests."""
 import io
 import json
 import shutil
@@ -47,13 +47,6 @@ class AppTests(unittest.TestCase):
         head, body = output.split(b"\r\n\r\n", 1)
         return int(head.split()[1]), body
 
-    def test_published_model(self):
-        game = NeuralGame(ROOT / "models/best.pt")
-        result = game({"moves": [], "sims": 6})
-        self.assertEqual(result["model"], "best")
-        self.assertEqual(len(result["moves"]), 1)
-        self.assertGreater(result["visits"], 0)
-
     def test_page(self):
         status, body = self.request()
         self.assertEqual(status, 200)
@@ -77,9 +70,74 @@ class AppTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "latest.pt"
             page = Path(tmp) / "board.html"
-            save(source, Net(8, 1), stage="stage2", step=1)
+            save(source, Net(8, 6), stage="stage2", step=1)
             export(source, page)
             subprocess.run(["node", ROOT / "offline/check.js", page], check=True, timeout=30)
+
+    @unittest.skipUnless(shutil.which("node"), "网络导出测试需要 Node.js 18+")
+    def test_export_matches_pytorch(self):
+        from az19 import Board
+        with tempfile.TemporaryDirectory() as tmp, torch.no_grad():
+            net = Net(8, 6).eval()
+            for block in net.trunk[3:]:
+                if block.context is not None:
+                    block.context.weight.normal_(0, .05)
+            path = Path(tmp) / "new.pt"
+            page = path.with_suffix(".html")
+            save(path, net, stage="stage2", step=2)
+            export(path, page)
+            engine = next(line for line in page.read_text().splitlines()
+                          if line.startswith("const engineSource="))
+            script = json.loads(engine.split("=", 1)[1]) + """
+const [l,v,m,o]=infer(features(move(start(),60)),true)
+console.log(JSON.stringify([[...l],v,m,[...o],W.plies]))
+"""
+            actual = json.loads(subprocess.check_output(
+                ["node"], input="const self={};\n" + script, text=True))
+            x = torch.tensor(Board.start().child(60).features()[None], dtype=torch.float32)
+            logits, v, h = net(x, return_features=True)
+            score = net.score(h).item() * 100
+            expected = .95*v.item() + .05*np.tanh(score/20)
+            np.testing.assert_allclose(actual[0], logits[0].numpy(), atol=1e-5)
+            self.assertAlmostEqual(actual[1], expected, places=5)
+            self.assertAlmostEqual(actual[2], score, places=3)
+            np.testing.assert_allclose(actual[3], net.owner(h).tanh().flatten().numpy(), atol=1e-5)
+            self.assertEqual(actual[4], 0)
+
+    @unittest.skipUnless(shutil.which("node"), "离线全盘抽样测试需要 Node.js 18+")
+    def test_global_budget_offline(self):
+        script = "const self={};\n" + (ROOT / "offline/engine.js").read_text() + """
+infer=()=>[new Float32Array(P+1),0]
+const W={plies:0}
+const b=move(start(),288)
+const picks=globalCandidates(b,16)
+const root=searchRoot(b,16)
+console.log(JSON.stringify([picks,globalCandidates(b,16),root.total,picks.map(a=>root.n[a])]))
+"""
+        picks, repeat, total, visits = json.loads(subprocess.check_output(["node", "-e", script]))
+        self.assertEqual(picks, repeat)
+        self.assertEqual(len(set(picks)), 4)
+        self.assertNotIn(288, picks)
+        self.assertEqual(total, 16)
+        self.assertGreaterEqual(min(visits), 1)
+
+    @unittest.skipUnless(shutil.which("node"), "离线特征测试需要 Node.js 18+")
+    def test_offline_late_features(self):
+        from az19 import Board
+        rng = np.random.default_rng(23)
+        b, moves = Board.start(), []
+        for _ in range(400):
+            f = b.features()
+            legal = np.flatnonzero(f[6] & ~f[9])
+            a = int(rng.choice(legal)) if len(legal) else P
+            moves.append(a)
+            b = b.child(a)
+        script = "const self={};\n" + (ROOT / "offline/engine.js").read_text() + """
+const b=JSON.parse(require('fs').readFileSync(0,'utf8')).reduce(move,start())
+console.log(JSON.stringify([...features(b)]))
+"""
+        actual = subprocess.check_output(["node", "-e", script], input=json.dumps(moves), text=True)
+        np.testing.assert_array_equal(json.loads(actual), b.features().flatten())
 
     @unittest.skipUnless(shutil.which("node"), "卷积测试需要 Node.js 18+")
     def test_offline_convolution(self):

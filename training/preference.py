@@ -54,8 +54,8 @@ def finish(boards, ema, rng):
                 logits, _ = ema(inputs.contiguous(memory_format=torch.channels_last))
             for i, features, row in zip(ids, x, logits.float().cpu().numpy()):
                 node = Node(boards[i])
-                # expand masks illegal points and applies the shared opening rule.
-                node.expand(features, row, 0., False, None, 0.)
+                # Stage two has no hand-crafted opening bias.
+                node.expand(features, row, 0., False, None, 0., opening_bonus=False)
                 if noise is None:
                     action = node.prior.argmax()
                 else:

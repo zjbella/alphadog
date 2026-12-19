@@ -1,7 +1,7 @@
 from threading import Lock
 import numpy as np
 import torch
-from az19 import MCTSTree, P, LIMIT, load_net, replay_board, search, best_action
+from az19 import endgame_action, MCTSTree, P, LIMIT, load_net, replay_board, search, best_action
 
 
 class NeuralGame:
@@ -32,10 +32,10 @@ class NeuralGame:
                 elif moves != self.last_moves:
                     self.tree.sync(b)
                 _, w, n, prior = search(
-                    [b], self.model, sims, np.random.default_rng(),
-                    trees=[self.tree], early_stop=True
+                    [b], self.model, sims, np.random.default_rng(moves),
+                    trees=[self.tree], early_stop=True, global_visits=min(4, sims // 4)
                 )[0]
-                a = best_action(n, prior)
+                a = endgame_action(b, self.model, best_action(n, prior), n, prior)
                 self.tree.advance(a)
                 self.last_moves = moves + [a]
             b = b.child(a, checked=False)
