@@ -66,7 +66,7 @@ class Residual(nn.Module):
 
 
 class Net(nn.Module):
-    def __init__(self, channels=32, blocks=3):
+    def __init__(self, channels=64, blocks=4):
         super().__init__()
         c = channels
         self.config = (channels, blocks)

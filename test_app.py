@@ -1,10 +1,13 @@
-"""In-process HTTP tests. Use a temporary network so a fresh clone needs no trained weights."""
+"""In-process HTTP tests. Cover both the release model and a temporary network."""
 import io
 import json
 import shutil
 import subprocess
 import tempfile
 import unittest
+
+import numpy as np
+import torch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -44,6 +47,13 @@ class AppTests(unittest.TestCase):
         head, body = output.split(b"\r\n\r\n", 1)
         return int(head.split()[1]), body
 
+    def test_published_model(self):
+        game = NeuralGame(ROOT / "models/best.pt")
+        result = game({"moves": [], "sims": 6})
+        self.assertEqual(result["model"], "best")
+        self.assertEqual(len(result["moves"]), 1)
+        self.assertGreater(result["visits"], 0)
+
     def test_page(self):
         status, body = self.request()
         self.assertEqual(status, 200)
@@ -70,6 +80,26 @@ class AppTests(unittest.TestCase):
             save(source, Net(8, 1), stage="stage2", step=1)
             export(source, page)
             subprocess.run(["node", ROOT / "offline/check.js", page], check=True, timeout=30)
+
+    @unittest.skipUnless(shutil.which("node"), "卷积测试需要 Node.js 18+")
+    def test_offline_convolution(self):
+        # Compare the Winograd transform, odd-width padding and residual skip with PyTorch.
+        rng = np.random.default_rng(42)
+        x = rng.normal(size=(3, 19, 19)).astype("float32")
+        w = rng.normal(size=(5, 3, 3, 3)).astype("float32")
+        bias = rng.normal(size=(5,)).astype("float32")
+        skip = rng.normal(size=(5, 19, 19)).astype("float32")
+        expected = torch.nn.functional.conv2d(
+            torch.from_numpy(x), torch.from_numpy(w), torch.from_numpy(bias), padding=1)
+        expected = torch.relu(expected + torch.from_numpy(skip))
+        script = (ROOT / "offline/winograd.js").read_text() + """
+const P=361
+const [x,w,b,skip]=JSON.parse(require('fs').readFileSync(0,'utf8')).map(a=>new Float32Array(a))
+console.log(JSON.stringify([...conv(x,[w,b],skip)]))
+"""
+        payload = json.dumps([a.flatten().tolist() for a in (x, w, bias, skip)])
+        actual = subprocess.check_output(["node", "-e", script], input=payload, text=True)
+        np.testing.assert_allclose(json.loads(actual), expected.flatten().numpy(), atol=1e-5)
 
     def test_invalid(self):
         for moves in ([1, 1], [-1], [P+1], [P, P, 40], [True]):

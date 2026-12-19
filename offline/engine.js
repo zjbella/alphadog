@@ -102,26 +102,6 @@ function features(b){
 }
 
 // W contains float32 parameters with the BatchNorm layers folded into convolution.
-function conv(input, layer, skip){
-  const [weight,bias]=layer, output=new Float32Array(bias.length*P)
-  let k=0
-  for(let ch=0;ch<bias.length;ch++){
-    const base=ch*P
-    output.fill(bias[ch],base,base+P)
-    for(let plane=0;plane<input.length;plane+=P){
-      for(let y=-1;y<=1;y++)for(let x=-1;x<=1;x++){
-        const w=weight[k++], delta=plane-base+y*19+x
-        const left=base+Math.max(0,-x), width=19-Math.abs(x)
-        const last=left+P-Math.max(0,y)*19
-        for(let j=left+Math.max(0,-y)*19;j<last;j+=19){
-          for(let i=j;i<j+width;i++)output[i]+=w*input[i+delta]
-        }
-      }
-    }
-  }
-  for(let i=0;i<output.length;i++)output[i]=Math.max(0,output[i]+(skip?skip[i]:0))
-  return output
-}
 function linear(x,layer,relu=false){
   const [w,b]=layer, y=b.slice()
   for(let i=0;i<b.length;i++){

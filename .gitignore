@@ -22,6 +22,7 @@ htmlcov/
 /stage2/
 /runs/
 *.pt
+!/models/best.pt
 *.pth
 *.ckpt
 *.log
@@ -40,8 +41,7 @@ htmlcov/
 !.env.example
 
 # Local single-file board with embedded model
-/alphadog.html
-/alphadog-ranked.html
+/alphadog*.html
 
 # Locally rendered video
 /demo/*.mp4

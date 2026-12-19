@@ -154,8 +154,8 @@ def movie(path, base, boards):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--model', type=Path, default=Path('stage2/latest.pt'))
-    parser.add_argument('--sims', type=int, default=16)
+    parser.add_argument('--model', type=Path, default=Path('models/best.pt'))
+    parser.add_argument('--sims', type=int, default=32)
     parser.add_argument('--out', type=Path, default=Path('demo'))
     parser.add_argument('--video', action='store_true')
     args = parser.parse_args()

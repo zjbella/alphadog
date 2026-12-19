@@ -5,19 +5,20 @@ from az19 import Board, P, LIMIT, load_net, search, best_action
 
 
 class NeuralGame:
-    def __init__(self, folder):
+    def __init__(self, path):
         device = "cuda" if torch.cuda.is_available() else "cpu"
         torch.set_num_threads(2)
-        name = "latest" if (folder/"latest.pt").exists() else "base"
-        self.name = name
-        self.model = load_net(folder/f"{name}.pt", device)
+        if path.is_dir():
+            path = path / ("latest.pt" if (path / "latest.pt").exists() else "base.pt")
+        self.name = path.stem
+        self.model = load_net(path, device)
         self.lock = Lock()
 
     def __call__(self, data):
         moves = data["moves"]
         sims = data.get("sims", 0)
         if (not isinstance(moves, list) or len(moves) > LIMIT or any(type(i) != int for i in moves)
-                or type(sims) != int or sims not in (0, 6, 16, 32, 128)):
+                or type(sims) != int or sims not in (0, 6, 16, 32, 64, 128)):
             raise ValueError("输入无效")
         b = Board.start()
         for a in moves:

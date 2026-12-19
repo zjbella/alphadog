@@ -42,13 +42,14 @@ def weights(checkpoint):
 
 def export(source, target):
     ck = torch.load(source, map_location="cpu", weights_only=True)
-    if ck.get("stage") != "stage2" or target.suffix.lower() != ".html":
-        raise ValueError("需要阶段二检查点与 .html 输出文件")
+    if not {"config", "net", "step"}.issubset(ck) or target.suffix.lower() != ".html":
+        raise ValueError("需要有效的模型与 .html 输出文件")
     payload = json.dumps(weights(ck), separators=(",", ":"))
     script = """const W=JSON.parse('""" + payload + """', (_,x) => typeof x === 'string'
       ? new Float32Array(Uint8Array.from(atob(x), c=>c.charCodeAt(0)).buffer) : x)
 """
-    script += (ROOT / "offline/engine.js").read_text(encoding="utf-8")
+    for module in ("winograd.js", "engine.js"):
+        script += (ROOT / "offline" / module).read_text(encoding="utf-8") + "\n"
     client = (ROOT / "offline/client.js").read_text(encoding="utf-8")
     client = client.replace("/*ENGINE*/", json.dumps(script, ensure_ascii=False))
     html = (ROOT / "index.html").read_text(encoding="utf-8")
@@ -63,7 +64,7 @@ def export(source, target):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", type=Path, default=ROOT / "stage2/latest.pt")
-    parser.add_argument("--out", type=Path, default=ROOT / "alphadog-ranked.html")
+    parser.add_argument("--model", type=Path, default=ROOT / "models/best.pt")
+    parser.add_argument("--out", type=Path, default=ROOT / "alphadog-best.html")
     args = parser.parse_args()
     export(args.model, args.out)

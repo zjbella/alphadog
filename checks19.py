@@ -245,6 +245,25 @@ class Neural(unittest.TestCase):
 
 
 class Training(unittest.TestCase):
+    def test_expansion_preserves_predictions(self):
+        from training.expand import expand_network
+        small = Net(16, 1).eval()
+        large = Net(64, 4).eval()
+        state = dict(config=small.config, net=small.state_dict(), stage="stage1")
+        expand_network(large, state)
+        x = torch.randn(4, 11, 19, 19)
+        with torch.no_grad():
+            torch.testing.assert_close(large(x), small(x), atol=1e-5, rtol=1e-5)
+        with self.assertRaises(ValueError):
+            expand_network(Net(8, 1), state)
+        with self.assertRaises(ValueError):
+            expand_network(large, dict(state, stage="stage2"))
+        self.assertEqual(Net().config, (64, 4))
+        self.assertEqual(arguments(["stage2"]).rollouts, 3)
+        self.assertEqual(arguments(["stage1"]).sims, 32)
+        self.assertEqual(arguments(["stage2"]).sims, 32)
+
+
     @patch("learn19.play")
     def test_transition_and_resume(self, simulated):
         from contextlib import redirect_stdout

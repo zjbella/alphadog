@@ -29,7 +29,7 @@ def sample_forks(history, count, rng):
         return forks
     for group in np.array_split(np.arange(len(eligible)), min(count, len(eligible))):
         board, moves, pi = eligible[rng.choice(group)]
-        # Randomize ties, which are frequent with only 16 root visits.
+        # Randomize ties, without preferring low-numbered moves.
         moves = rng.permutation(moves)
         a, b = moves[np.argsort(-pi[moves], kind="stable")[:2]]
         forks.append(Fork(board, int(a), int(b)))
@@ -37,38 +37,57 @@ def sample_forks(history, count, rng):
 
 
 @torch.inference_mode()
-def finish(boards, ema):
-    """Roll out all branches in parallel using the same greedy EMA for both sides."""
+def finish(boards, ema, rng):
+    """Each adjacent A/B pair shares Gumbel draws, independent across trials and plies."""
     ema.eval()
     device = next(ema.parameters()).device
     active = [i for i, b in enumerate(boards) if not b.over]
     while active:
-        x = np.stack([boards[i].features() for i in active])
-        inputs = torch.as_tensor(x, dtype=torch.float32, device=device)
-        logits, _ = ema(inputs.contiguous(memory_format=torch.channels_last))
-        scores = logits.cpu().numpy()
+        # Index by the original pair, even after one branch terminates early.
+        noise = rng.gumbel(size=(len(boards) // 2, P + 1)) if rng is not None else None
         pending = []
-        for i, features, row in zip(active, x, scores):
-            node = Node(boards[i])
-            node.expand(features, row, 0., False, None, 0.)
-            boards[i] = boards[i].child(int(node.prior.argmax()), checked=False)
-            if not boards[i].over:
-                pending.append(i)
+        for start in range(0, len(active), 128):
+            ids = active[start:start + 128]
+            x = np.stack([boards[i].features() for i in ids])
+            inputs = torch.as_tensor(x, dtype=torch.float32, device=device)
+            logits, _ = ema(inputs.contiguous(memory_format=torch.channels_last))
+            for i, features, row in zip(ids, x, logits.cpu().numpy()):
+                node = Node(boards[i])
+                # expand masks illegal points and applies the shared opening rule.
+                node.expand(features, row, 0., False, None, 0.)
+                if noise is None:
+                    action = node.prior.argmax()
+                else:
+                    # Gumbel-max draws from the masked prior at temperature 0.65.
+                    legal = np.flatnonzero(node.prior)
+                    perturbed = np.log(node.prior[legal]) + .65 * noise[i // 2, legal]
+                    action = legal[perturbed.argmax()]
+                boards[i] = boards[i].child(int(action), checked=False)
+                if not boards[i].over:
+                    pending.append(i)
         active = pending
 
 
-def compare(forks, ema):
-    """Return (features, preferred point, other point, positive gap in points)."""
+def compare(forks, ema, repeats=1, rng=None):
+    """Compare mean terminal margins, requiring majority support for the ranking."""
+    if repeats < 1 or (repeats > 1 and rng is None):
+        raise ValueError("多次续局需要有效的随机数生成器和正次数")
     if not forks:
         return []
-    boards = [f.board.child(a) for f in forks for a in (f.first, f.second)]
-    finish(boards, ema)
+    boards = [f.board.child(a) for f in forks for _ in range(repeats)
+              for a in (f.first, f.second)]
+    finish(boards, ema, rng if repeats > 1 else None)
     pairs = []
-    for f, left, right in zip(forks, boards[::2], boards[1::2]):
-        if left.ply == LIMIT or right.ply == LIMIT:
+    for i, f in enumerate(forks):
+        trials = boards[2*i*repeats:2*(i+1)*repeats]
+        # Avoid partial estimates if any continuation was cut off.
+        if any(b.ply == LIMIT for b in trials):
             continue
-        gap = f.board.turn * (left.score() - right.score())
-        if abs(gap) < 2:
+        margins = np.array([b.score() for b in trials]).reshape(repeats, 2) * f.board.turn
+        left, right = margins.mean(axis=0)
+        gap = float(left - right)
+        support = np.count_nonzero((margins[:, 0] - margins[:, 1]) * gap > 0)
+        if abs(gap) < 2 or support * 2 <= repeats:
             continue
         good, bad = (f.first, f.second) if gap > 0 else (f.second, f.first)
         pairs.append((f.board.features(), good, bad, abs(gap)))

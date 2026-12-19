@@ -38,6 +38,38 @@ class Preferences(unittest.TestCase):
             b.ply = LIMIT-1
             self.assertEqual(compare([Fork(b, 1, 2)], None), [])
 
+    def test_mean_margins_and_majority_vote(self):
+        rng = np.random.default_rng(1)
+        forks = [Fork(Board.start(), 1, 2), Fork(Board.start().child(P), 1, 2)]
+        # A is better for Black by (6 + 8 - 2) / 3 = 4. White prefers B.
+        scores = [6.5, .5, 8.5, .5, -1.5, .5] * 2
+        with patch('training.preference.finish') as roll, patch.object(
+                Board, 'score', side_effect=scores):
+            pairs = compare(forks, None, 3, rng)
+            self.assertEqual(len(roll.call_args.args[0]), 12)
+        self.assertEqual([pair[1:] for pair in pairs], [(1, 2, 4.), (2, 1, 4.)])
+        with patch('training.preference.finish'), patch.object(
+                Board, 'score', side_effect=[90.5, .5, .5, 3.5, .5, 3.5]):
+            self.assertEqual(compare(forks[:1], None, 3, rng), [])
+        with self.assertRaises(ValueError):
+            compare(forks, None, 3)
+
+    def test_paired_draws_change_between_repetitions(self):
+        from az19 import Net
+        from training.preference import finish
+        net = Net(8, 1)
+        with torch.no_grad():
+            for param in net.parameters():
+                param.zero_()
+        # Equal starting boards receive identical noise within a pair.
+        boards = [Board.start() for _ in range(12)]
+        for b in boards:
+            b.ply = LIMIT - 1
+        finish(boards, net, np.random.default_rng(123))
+        last = [b.last for b in boards]
+        self.assertEqual(last[::2], last[1::2])
+        self.assertGreater(len(set(last)), 1)
+
     def test_gradient_prefers_better_move_only(self):
         logits = torch.zeros(2, P+1, requires_grad=True)
         good = torch.tensor([5, 5])
