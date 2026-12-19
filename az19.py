@@ -1,4 +1,4 @@
-"""19x19 neural MCTS. Each search batches leaves across independent boards."""
+""" 19x19 neural MCTS. Each search batches leaves across independent boards."""
 import ctypes as C
 from pathlib import Path
 import numpy as np
