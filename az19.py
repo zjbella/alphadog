@@ -93,19 +93,19 @@ lib.mcts_tree_pool_size.argtypes = [C.c_void_p]
 lib.mcts_tree_pool_size.restype = C.c_int
 
 lib.mcts_prepare_batch.argtypes = [
-    C.POINTER(C.c_void_p), C.POINTER(Board), C.c_int, C.c_int, C.c_float, C.c_uint64
+    C.POINTER(C.c_void_p), C.POINTER(Board), C.c_int, C.c_void_p, C.c_float, C.c_uint64
 ]
 lib.mcts_prepare_batch.restype = None
 
 lib.mcts_select_batch.argtypes = [
-    C.POINTER(C.c_void_p), C.c_int, C.c_int, C.c_int, C.c_int,
+    C.POINTER(C.c_void_p), C.c_int, C.c_void_p, C.c_int, C.c_int,
     C.c_void_p, C.c_void_p, C.c_void_p
 ]
 lib.mcts_select_batch.restype = C.c_int
 
 lib.mcts_expand_batch.argtypes = [
     C.POINTER(C.c_void_p), C.c_void_p, C.c_void_p, C.c_void_p, C.c_int,
-    C.c_float, C.c_int, C.c_float, C.c_int, C.c_int, C.c_int, C.c_void_p, C.c_void_p
+    C.c_float, C.c_void_p, C.c_float, C.c_void_p, C.c_int, C.c_int, C.c_void_p, C.c_void_p
 ]
 lib.mcts_expand_batch.restype = None
 
@@ -214,6 +214,8 @@ class Node:
         self.board = board
         self.children = {}
         self.prior = None
+        self.raw_prior = None
+        self.explored_prior = 0.0
 
     def expand(self, x, logits, guide, noise, rng, value, temperature=1.):
         self.fpu = value
@@ -230,27 +232,39 @@ class Node:
             logits[:P] += (1 - b.ply / OPENING_PLIES) * OPENING_BIAS
         if guide:
             logits[:P] += guide*(3.5*f[7]+1.8*f[8]+.65*f[10])
-        if noise:
-            logits /= temperature
+        logits = logits.astype(np.float32, copy=True)
         logits[~allowed] = -np.inf
-        p = np.exp(logits - logits.max())
-        p /= p.sum()
+        raw = np.exp(logits - logits.max())
+        raw /= raw.sum()
+        self.raw_prior = raw
         if noise:
+            if temperature != 1.:
+                p = np.where(raw > 0, np.power(raw, 1.0 / temperature), 0.0)
+                p /= p.sum()
+            else:
+                p = raw.copy()
+            n_allowed = int(allowed.sum())
+            alpha = min(0.3, 10.83 / max(1, n_allowed))
             p *= .75
-            p[allowed] += .25*rng.dirichlet(np.full(allowed.sum(), .3))
+            p[allowed] += .25*rng.dirichlet(np.full(n_allowed, alpha))
+        else:
+            p = raw
         self.prior = p
         self.n = np.zeros(P+1, np.float32)
         self.w = np.zeros_like(self.n)
         self.total = 0
         self.sum_value = 0.0
+        self.explored_prior = 0.0
 
-    def select(self):
+    def select(self, is_root=False):
         # Q is from the perspective of the player selecting this edge.
-        # After one simulation, compare untried edges on the same value scale
-        # as tried edges, even when V(parent) and -V(child) disagree.
-        untried = self.sum_value/self.total if self.total else self.fpu
+        # Apply KataGo-style FPU reduction scaled by sqrt(explored_prior).
+        base_v = self.sum_value/self.total if self.total else self.fpu
+        fpu_red = 0.10 if is_root else 0.25
+        explored = min(1.0, max(0.0, self.explored_prior))
+        untried = base_v - fpu_red * (explored ** 0.5)
         q = np.where(self.n > 0, self.w/np.maximum(1, self.n), untried)
-        u = q + 2.0*(1+self.total)**.5*self.prior/(1+self.n)
+        u = q + 1.5*(1+self.total)**.5*self.prior/(1+self.n)
         u[self.prior == 0] = -np.inf
         a = int(u.argmax())
         if a not in self.children:
@@ -261,11 +275,25 @@ class Node:
 @torch.inference_mode()
 def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
            trees=None, early_stop=False, dynamic_budget=False):
-    if not boards or sims < 1 or any(b.over for b in boards):
+    count = len(boards)
+    if not boards or any(b.over for b in boards):
         raise ValueError("搜索需要未终局棋盘和正模拟次数")
+    if isinstance(sims, (int, np.integer)):
+        if int(sims) < 1:
+            raise ValueError("搜索需要未终局棋盘和正模拟次数")
+        target_sims = np.full(count, int(sims), dtype=np.int32)
+    else:
+        target_sims = np.asarray(sims, dtype=np.int32)
+        if target_sims.shape != (count,) or (target_sims < 1).any():
+            raise ValueError("搜索需要未终局棋盘和正模拟次数")
+    if isinstance(noise, (bool, int, np.bool_, np.integer)):
+        noise_arr = np.full(count, int(bool(noise)), dtype=np.int32)
+    else:
+        noise_arr = np.asarray([int(bool(v)) for v in noise], dtype=np.int32)
+        if noise_arr.shape != (count,):
+            raise ValueError("noise 数量必须与 boards 一致")
     net.eval()
     device = next(net.parameters()).device
-    count = len(boards)
 
     if trees is None:
         use_trees = _acquire_scratch_trees(count)
@@ -282,21 +310,22 @@ def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
     board_arr = (Board * count)(*boards)
     seed = int(rng.integers(0, (1 << 63) - 1)) if rng is not None else 0
 
-    lib.mcts_prepare_batch(handle_arr, board_arr, count, int(bool(noise)), float(temperature), seed)
+    lib.mcts_prepare_batch(
+        handle_arr, board_arr, count, noise_arr.ctypes.data, float(temperature), seed
+    )
 
     feat_buf = np.empty((count, PLANES, 19, 19), dtype=np.int8)
     done_sims = np.zeros(count, dtype=np.int32)
     finished = np.zeros(count, dtype=np.uint8)
     es_flag = int(bool(early_stop))
     db_flag = int(bool(dynamic_budget))
-    noise_flag = int(bool(noise))
     guide_f = float(guide)
     temp_f = float(temperature)
     use_cuda_amp = device.type == "cuda"
 
     while not finished.all():
         n_pending = lib.mcts_select_batch(
-            handle_arr, count, int(sims), es_flag, db_flag,
+            handle_arr, count, target_sims.ctypes.data, es_flag, db_flag,
             done_sims.ctypes.data, finished.ctypes.data, feat_buf.ctypes.data
         )
         if n_pending == 0:
@@ -312,8 +341,8 @@ def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
         values_np = np.ascontiguousarray(values.float().cpu().numpy(), dtype=np.float32)
         lib.mcts_expand_batch(
             handle_arr, feat_buf.ctypes.data, logits_np.ctypes.data, values_np.ctypes.data,
-            n_pending, guide_f, noise_flag, temp_f, int(sims), es_flag, db_flag,
-            done_sims.ctypes.data, finished.ctypes.data
+            n_pending, guide_f, noise_arr.ctypes.data, temp_f, target_sims.ctypes.data,
+            es_flag, db_flag, done_sims.ctypes.data, finished.ctypes.data
         )
 
     out_w = np.empty((count, P + 1), dtype=np.float32)
@@ -333,6 +362,8 @@ def search(boards, net, sims, rng, noise=False, guide=0., temperature=1.,
 def backup(path, value):
     for node, a in reversed(path):
         value = -value
+        if node.n[a] == 0:
+            node.explored_prior += float(node.raw_prior[a])
         node.w[a] += value
         node.n[a] += 1
         node.total += 1

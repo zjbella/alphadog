@@ -8,8 +8,10 @@ import numpy as np
 import torch
 
 from az19 import Board, MCTSTree, Net, Node, backup, replay_board, search, best_action, P, LIMIT
-from learn19 import arguments, initialize, load, load_net, save, train
-from training.optimization import ema_step, epoch_groups, move_entropy, optimize, score_head, outcome_weights
+from learn19 import arguments, initialize, load, load_net, save, step_schedule, train
+from training.optimization import (
+    ema_step, epoch_groups, move_entropy, optimize, ownership_head, score_head, outcome_weights
+)
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import choose_move, play
 from web19 import NeuralGame
@@ -136,20 +138,22 @@ class Neural(unittest.TestCase):
 
     def test_two_sided_labels(self):
         # Force two passes. Both sides of each game must appear, even on a loss.
-        visits = np.zeros(P+1)
+        visits = np.zeros(P+1, dtype=np.float32)
         visits[P] = 1
         result = (visits, visits, visits, visits)
         with patch("training.selfplay.search", side_effect=lambda boards, *args: [result]*len(boards)):
             data, _, _ = play(object(), object(), 2, 1, np.random.default_rng(123))
-        self.assertEqual([z for _, _, z, _ in data], [-1, 1, -1, 1])
-        self.assertEqual([int(x[4, 0, 0]) for x, _, _, _ in data], [1, 0, 1, 0])
+        self.assertEqual([z for _, _, z, *_ in data], [-1, 1, -1, 1])
+        self.assertEqual([int(x[4, 0, 0]) for x, *_ in data], [1, 0, 1, 0])
+        self.assertEqual(len(data[0]), 6)
+        self.assertEqual(data[0][4].shape, (19, 19))
 
     def test_replay_preserves_targets(self):
-        visits = np.zeros(P+1)
+        visits = np.zeros(P+1, dtype=np.float32)
         visits[P] = 1
         with patch("training.selfplay.search", return_value=[(visits,)*4]):
             data, _, _ = play(object(), None, 1, 1, np.random.default_rng(1))
-        self.assertEqual([(z, s) for _, _, z, s in data], [(-1., -7.5), (1., 7.5)])
+        self.assertEqual([(float(z), float(s)) for _, _, z, s, *_ in data], [(-1., -7.5), (1., 7.5)])
         restored = unpack_round(pack_round(data))
         for row, loaded in zip(data, restored):
             for actual, expected in zip(loaded, row):
@@ -159,10 +163,11 @@ class Neural(unittest.TestCase):
         history = []
         for step in range(6):
             new = [(step, i) for i in range(36)]
-            mixed = with_replay(new, history, 4, np.random.default_rng(42))
+            mixed = with_replay(new, history, 4, np.random.default_rng(42), ratio=1.5)
             self.assertEqual([d[0][0] for d in history], list(range(max(0, step-3), step+1)))
             self.assertEqual(mixed[:36], new)
-            self.assertEqual(len(set(mixed)), 48 if step else 36)
+            expected_old = min(step * 36, 54)
+            self.assertEqual(len(set(mixed)), 36 + expected_old)
             self.assertTrue(all(step-3 <= t < step for t, _ in mixed[36:]))
 
     def test_epoch_coverage(self):
@@ -207,14 +212,24 @@ class Neural(unittest.TestCase):
 
     def test_exploration(self):
         rng = np.random.default_rng(9)
-        n = np.zeros(P+1)
-        n[8], n[14] = 15, 1
+        n = np.zeros(P+1, dtype=np.float32)
+        w = np.zeros(P+1, dtype=np.float32)
+        # Move 8 is best (15 visits, Q=+0.4), move 14 is viable (4 visits, Q=+0.3),
+        # move 20 is a 1-visit blunder (Q=-0.9) and must never be selected.
+        n[8], n[14], n[20] = 15, 4, 1
+        w[8], w[14], w[20] = 6.0, 1.2, -0.9
         def choose(ply, training, epsilon):
-            return choose_move(ply, n/16, n, n/16, rng, training, epsilon)
+            return choose_move(ply, n/20, n, n/20, rng, training, epsilon, w)
         self.assertEqual(choose(140, True, 1), 14)
         self.assertEqual(choose(140, True, 0), 8)
         self.assertEqual(choose(140, False, 1), 8)
-        self.assertEqual(choose(300, True, 1), 8)
+        self.assertEqual(choose(240, True, 1), 8)
+        # If the only alternative is a severe Q blunder, stay greedy even at epsilon=1.
+        n_bad = np.zeros(P+1, dtype=np.float32)
+        w_bad = np.zeros(P+1, dtype=np.float32)
+        n_bad[8], n_bad[20] = 15, 4
+        w_bad[8], w_bad[20] = 6.0, -3.2
+        self.assertEqual(choose_move(140, n_bad/19, n_bad, n_bad/19, rng, True, 1.0, w_bad), 8)
         b = Board.start()
         net = Net(8, 1)
         # Temperature must never change an evaluation search.
@@ -222,6 +237,33 @@ class Neural(unittest.TestCase):
         y = search([b], net, 16, rng, temperature=3.)
         np.testing.assert_array_equal(x[0][2], y[0][2])
         np.testing.assert_array_equal(x[0][3], y[0][3])
+
+    def test_per_board_sims_and_pcr(self):
+        net = Net(8, 1).eval()
+        a = Board.start().child(180)
+        b = Board.start().child(60)
+        res = search([a, b], net, [12, 4], np.random.default_rng(7), noise=[True, False])
+        self.assertEqual(int(res[0][2].sum()), 12)
+        self.assertEqual(int(res[1][2].sum()), 4)
+
+    def test_ownership_head_and_policy_mask(self):
+        net = Net(8, 1)
+        scorer = score_head(8)
+        owner = ownership_head(8)
+        opt = torch.optim.AdamW(list(net.parameters()) + list(scorer.parameters()) + list(owner.parameters()), lr=1e-2)
+        x = Board.start().features()
+        pi = np.zeros(P+1, dtype=np.float32)
+        pi[180] = 1.0
+        own_map = np.ones((19, 19), dtype=np.int8)
+        # Half full-search (p_weight=1), half fast-search (p_weight=0)
+        data = [(x, pi, np.float32(1.0), np.float32(10.0), own_map, np.float32(1.0 if i % 2 == 0 else 0.0))
+                for i in range(8)]
+        args = Namespace(batch=4, updates=2, entropy=0.01, score_weight=0.2, ownership_weight=1.5, rank_weight=0.0)
+        metrics = optimize(net, opt, data, args, np.random.default_rng(0), scorer, owner_head=owner, freeze_bn=False)
+        self.assertEqual(len(metrics), 7)
+        self.assertGreater(metrics[0], 0.0)
+        self.assertGreater(metrics[6], 0.0)
+        self.assertTrue(all(np.isfinite(m) for m in metrics))
 
     def test_entropy(self):
         x = torch.zeros(2, 11, 19, 19)
@@ -326,8 +368,20 @@ class Training(unittest.TestCase):
             expand_network(large, dict(state, stage="stage2"))
         self.assertEqual(Net().config, (64, 4))
         self.assertEqual(arguments(["stage2"]).rollouts, 3)
-        self.assertEqual(arguments(["stage1"]).sims, 32)
-        self.assertEqual(arguments(["stage2"]).sims, 32)
+        self.assertEqual(arguments(["stage1"]).sims, 48)
+        self.assertEqual(arguments(["stage2"]).sims, 48)
+        self.assertEqual(arguments(["eval"]).sims, 32)
+        # Verify stage2 guide anneals to 0 and stays 0 when extended beyond anneal_rounds.
+        a2 = arguments(["stage2"])
+        lr1, g1, e1 = step_schedule(1, a2, True)
+        lr_end, g_end, e_end = step_schedule(a2.anneal_rounds, a2, True)
+        lr_ext, g_ext, e_ext = step_schedule(a2.anneal_rounds + 10, a2, True)
+        self.assertAlmostEqual(lr1, a2.lr)
+        self.assertAlmostEqual(g1, a2.guide)
+        self.assertAlmostEqual(lr_end, a2.min_lr)
+        self.assertEqual(g_end, 0.0)
+        self.assertAlmostEqual(e_end, 0.2 * e1)
+        self.assertEqual((lr_ext, g_ext, e_ext), (lr_end, g_end, e_end))
 
 
     @patch("learn19.play")
@@ -340,33 +394,39 @@ class Training(unittest.TestCase):
         for i in range(8):
             pi = np.zeros(P+1, dtype=np.float32)
             pi[i] = 1.
-            samples.append((b.features(), pi, b.turn, 4.5*b.turn))
+            owner = np.full((19, 19), b.turn, dtype=np.int8)
+            samples.append((b.features(), pi, np.float32(b.turn), np.float32(4.5*b.turn),
+                            owner, np.float32(1.0 if i % 2 == 0 else 0.0)))
             b = b.child(i)
         simulated.return_value = samples, np.array([4.5, -4.5]), 0
         with tempfile.TemporaryDirectory() as root, redirect_stdout(StringIO()):
             def config(stage, folder, rounds, *flags):
                 return arguments([stage, "--device", "cpu", "--games", "2",
                                   "--batch", "3", "--updates", "2", "--rounds", str(rounds),
-                                  "--out", str(Path(root)/folder), *flags])
+                                  "--replay-rounds", "4", "--out", str(Path(root)/folder), *flags])
 
             cpu = torch.device("cpu")
             first = config("stage1", "base", 1, "--channels", "8")
             train(first, cpu)
             path = first.out/"base.pt"
             base = load(path)
+            self.assertIn("ownership_head", base)
+            self.assertIn("score_head", base)
 
             def second(folder, rounds, *flags):
                 return config("stage2", folder, rounds, "--base", str(path), *flags)
 
             args = second("whole", 5)
-            _, _, net, opt, ema, head, ck = initialize(args, cpu)
+            _, _, net, opt, ema, head, own_head, ck = initialize(args, cpu)
             self.assertIsNone(ck)
             torch.testing.assert_close(net.state_dict(), base["net"])
             torch.testing.assert_close(ema.state_dict(), base["net"])
+            torch.testing.assert_close(head.state_dict(), base["score_head"])
+            torch.testing.assert_close(own_head.state_dict(), base["ownership_head"])
             self.assertFalse(any(p.requires_grad for p in ema.parameters()))
-            torch.testing.assert_close(opt.state_dict()["state"], base["optimizer"]["state"])
+            # Stage 2 starts with fresh AdamW moments for the new loss/lr schedule.
+            self.assertEqual(opt.state_dict()["state"], {})
             self.assertEqual([g["lr"] for g in opt.param_groups], [args.lr, args.score_lr])
-            self.assertTrue(all(p not in opt.state for p in head.parameters()))
 
             torch.manual_seed(42)
             train(args, cpu)
@@ -375,7 +435,7 @@ class Training(unittest.TestCase):
             train(second("split", 5, "--resume"), cpu)
             full = load(args.out/"latest.pt")
             restored = load(Path(root)/"split/latest.pt")
-            for key in ("net", "ema", "score_head", "optimizer"):
+            for key in ("net", "ema", "score_head", "ownership_head", "optimizer"):
                 torch.testing.assert_close(full[key], restored[key], rtol=0, atol=0)
             self.assertEqual(restored["step"], 5)
             self.assertEqual(restored["replay"], full["replay"])

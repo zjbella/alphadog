@@ -9,24 +9,36 @@ from training.preference import sample_forks
 search = _default_search
 
 
-def choose_move(ply, pi, visits, prior, rng, training, epsilon):
-    if training and ply < 100:
-        return int(rng.choice(P+1, p=pi))
+def choose_move(ply, pi, visits, prior, rng, training, epsilon, values=None):
+    if training and ply < 36:
+        probs = pi if ply < 24 else np.square(pi)
+        total = float(probs.sum())
+        if total > 0.0:
+            probs = probs / total
+            return int(rng.choice(P + 1, p=probs))
     greedy = best_action(visits, prior)
-    if training and ply < 300 and epsilon and rng.random() < epsilon:
-        alternatives = np.flatnonzero(visits[:P])
+    if training and ply < 240 and epsilon and rng.random() < epsilon:
+        min_visits = max(1.0, 0.2 * float(visits[greedy]))
+        alternatives = np.flatnonzero(visits[:P] >= min_visits)
         alternatives = alternatives[alternatives != greedy]
+        if values is not None and visits[greedy] > 0 and len(alternatives):
+            q_best = float(values[greedy]) / float(visits[greedy])
+            q_alt = values[alternatives] / visits[alternatives]
+            alternatives = alternatives[q_alt >= q_best - 0.25]
         if len(alternatives):
-            return int(rng.choice(alternatives))
+            weights = visits[alternatives].astype(np.float64)
+            weights /= weights.sum()
+            return int(rng.choice(alternatives, p=weights))
     return greedy
 
 
 def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., epsilon=0.,
-         forks=None, forks_per_game=0, fork_rng=None):
-    """One synchronized batch with per-actor MCTS tree reuse and early stopping."""
+         forks=None, forks_per_game=0, fork_rng=None, fast_sims=0, full_prob=1.0):
+    """One synchronized batch with per-actor MCTS tree reuse, PCR, and ownership labels."""
     boards = [Board.start() for _ in range(games)]
     histories = [[] for _ in boards]
     sides = [1 if i%2 == 0 else -1 for i in range(games)]
+    use_pcr = bool(training and fast_sims > 0 and fast_sims < sims and full_prob < 1.0)
 
     # Maintain one pure C++ MCTS tree per (actor, game) so distinct networks never share values.
     distinct_actors = other is not None and other is not net
@@ -47,22 +59,31 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
             for actor, ids in groups.items():
                 actor_trees = trees_primary if (not distinct_actors or actor is net) else trees_other
                 sub_trees = [actor_trees[i] for i in ids]
+                if use_pcr:
+                    full_flags = [bool(rng.random() < full_prob) for _ in ids]
+                    move_sims = [sims if f else fast_sims for f in full_flags]
+                    move_noise = full_flags
+                else:
+                    full_flags = [True] * len(ids)
+                    move_sims = sims
+                    move_noise = training
                 if search is _default_search:
                     results = search(
-                        [boards[i] for i in ids], actor, sims, rng, training, guide, temperature,
-                        sub_trees, not training, training
+                        [boards[i] for i in ids], actor, move_sims, rng, move_noise, guide,
+                        temperature, sub_trees, not training, training
                     )
                 else:
                     results = search(
                         [boards[i] for i in ids], actor, sims, rng, training, guide, temperature
                     )
-                for i, (pi, _, visits, prior) in zip(ids, results):
+                for i, is_full, (pi, w, visits, prior) in zip(ids, full_flags, results):
                     b = boards[i]
+                    is_primary = (not distinct_actors) or (b.turn == sides[i])
                     # Include both colors: even if the learner loses every game,
-                    # each trajectory supplies alternating win/loss targets.
+                    # each trajectory supplies alternating win/loss/ownership targets.
                     if training:
-                        histories[i].append((b, pi))
-                    a = choose_move(b.ply, pi, visits, prior, rng, training, epsilon)
+                        histories[i].append((b, pi, is_full, is_primary))
+                    a = choose_move(b.ply, pi, visits, prior, rng, training, epsilon, w)
                     boards[i] = b.child(a, checked=False)
                     trees_primary[i].advance(a)
                     if trees_other is not None:
@@ -78,15 +99,32 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
         if training:
             history = histories[i]
             if (len(history) != b.ply or len(history) < 2 or
-                    any(board.ply != j for j, (board, _) in enumerate(history))):
+                    any(board.ply != j for j, (board, *_) in enumerate(history))):
                 raise RuntimeError(f"第 {i+1} 盘未完整记录双方局面")
             if forks is not None:
-                forks.extend(sample_forks(history, forks_per_game, fork_rng))
+                full_history = [(board, pi) for board, pi, is_full, _ in history if is_full]
+                forks.extend(sample_forks(full_history, forks_per_game, fork_rng))
         score = b.score()
+        owner = b.ownership()
         margins.append(score*sides[i])
-        for board, pi in histories[i]:
-            # The same terminal margin provides both targets, in the mover's frame.
-            samples.append((board.features(), pi, board.turn*np.sign(score), board.turn*score))
+        primary_won = (score * sides[i]) > 0.0
+        for board, pi, is_full, is_primary in histories[i]:
+            if not is_full:
+                p_weight = 0.0
+            elif not distinct_actors or is_primary:
+                p_weight = 1.0
+            else:
+                # Only learn policy from lagged EMA moves when EMA actually won the game.
+                p_weight = 0.5 if not primary_won else 0.0
+            # The same terminal result provides win, margin, and 361-point ownership labels.
+            samples.append((
+                board.features(),
+                pi.astype(np.float32, copy=False),
+                np.float32(board.turn * np.sign(score)),
+                np.float32(board.turn * score),
+                (owner * board.turn).astype(np.int8),
+                np.float32(p_weight),
+            ))
     return samples, np.asarray(margins), sum(b.ply == LIMIT for b in boards)
 
 

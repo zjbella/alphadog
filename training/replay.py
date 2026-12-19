@@ -20,16 +20,20 @@ def unpack_round(blob):
     return list(zip(*columns))
 
 
-def with_replay(data, history, window, rng):
-    """All current samples plus up to 1/3 as many past samples, uniform across rounds."""
+def with_replay(data, history, window, rng, ratio=1.5):
+    """All current samples plus up to ratio*len(data) past samples, balanced across rounds."""
     if window <= 1:
         return data
     del history[:max(0, len(history)-window+1)]
     mixed = list(data)
-    if history:
-        budget = len(data)//3
-        for i, old in enumerate(history):
-            n = min(len(old), budget//len(history)+int(i < budget%len(history)))
-            mixed.extend(old[j] for j in rng.choice(len(old), size=n, replace=False))
+    if history and ratio > 0:
+        remaining = int(round(len(data) * ratio))
+        for idx, old in enumerate(history):
+            left_rounds = len(history) - idx
+            want = remaining // left_rounds + int(idx < remaining % left_rounds)
+            n = min(len(old), want)
+            if n > 0:
+                mixed.extend(old[j] for j in rng.choice(len(old), size=n, replace=False))
+                remaining -= n
     history.append(data)
     return mixed

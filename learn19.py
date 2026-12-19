@@ -1,7 +1,8 @@
-"""Neural MCTS self-play, then EMA self-play with replay and paired move ranking."""
+"""Neural MCTS self-play with Playout Cap Randomization, ownership/score heads, and EMA."""
 import argparse
 import copy
 import hashlib
+import math
 import time
 from pathlib import Path
 
@@ -9,7 +10,7 @@ import numpy as np
 import torch
 
 from az19 import Net, OPENING_PLIES, load_net
-from training.optimization import ema_step, optimize, score_head
+from training.optimization import ema_step, optimize, ownership_head, score_head
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import evaluate, play
 from training.preference import compare
@@ -24,20 +25,32 @@ def arguments(argv=None):
         base = name == "stage1"
         p.add_argument("--device", choices=["cpu", "cuda"], default="cuda" if torch.cuda.is_available() else "cpu")
         p.add_argument("--threads", type=int, default=2)
-        p.add_argument("--sims", type=int, default=32)
+        p.add_argument("--sims", type=int, default=32 if name == "eval" else 48)
         if name == "eval":
             p.add_argument("--model", type=Path, default=Path("stage2/latest.pt"))
             p.add_argument("--against", type=Path, default=Path("models/best.pt"))
             continue
         p.add_argument("--seed", type=int, default=42)
-        p.add_argument("--games", type=int, default=4)
+        p.add_argument("--games", type=int, default=8)
         p.add_argument("--out", type=Path, default=Path(name))
         p.add_argument("--resume", action="store_true")
-        p.add_argument("--rounds", type=int, default=4 if base else 16)
-        p.add_argument("--updates", type=int, default=64 if base else 24)
+        p.add_argument("--rounds", type=int, default=6 if base else 20)
+        p.add_argument("--anneal-rounds", type=int, default=6 if base else 16,
+                       help="学习率与先验退火周期（独立于 --rounds 以保证续训一致）")
+        p.add_argument("--updates", type=int, default=48)
         p.add_argument("--batch", type=int, default=32)
-        p.add_argument("--lr", type=float, default=.0003 if base else .00005)
+        p.add_argument("--lr", type=float, default=.0005 if base else .0002)
+        p.add_argument("--min-lr", type=float, default=.0002 if base else .00003)
         p.add_argument("--guide", type=float, default=1. if base else .5)
+        p.add_argument("--fast-sims", type=int, default=10,
+                       help="Playout Cap Randomization 快速模拟次数，0 表示禁用")
+        p.add_argument("--full-prob", type=float, default=.35,
+                       help="使用完整模拟并计入策略训练的概率")
+        p.add_argument("--score-weight", type=float, default=.2)
+        p.add_argument("--ownership-weight", type=float, default=1.5)
+        p.add_argument("--score-lr", "--aux-lr", dest="score_lr", type=float, default=.003)
+        p.add_argument("--replay-rounds", type=int, default=4 if base else 16)
+        p.add_argument("--replay-ratio", type=float, default=1.0 if base else 1.5)
         if base:
             p.add_argument("--expand-from", type=Path, help="扩容旧阶段一网络，重新初始化 AdamW")
             p.add_argument("--channels", type=int, default=64)
@@ -45,25 +58,45 @@ def arguments(argv=None):
         else:
             p.add_argument("--base", type=Path, default=Path("stage1/base.pt"))
             p.add_argument("--decay", type=float, default=.9)
-            p.add_argument("--entropy", type=float, default=.06)
-            p.add_argument("--temperature", type=float, default=1.45)
-            p.add_argument("--epsilon", type=float, default=.12)
-            p.add_argument("--score-weight", type=float, default=.2)
-            p.add_argument("--score-lr", type=float, default=.003)
-            p.add_argument("--forks", type=int, default=6, help="每盘最多比较的局面数，0 表示禁用")
+            p.add_argument("--entropy", type=float, default=.01)
+            p.add_argument("--temperature", type=float, default=1.15)
+            p.add_argument("--epsilon", type=float, default=.08)
+            p.add_argument("--forks", type=int, default=0, help="每盘最多比较的局面数，0 表示禁用")
             p.add_argument("--rollouts", type=int, default=3, help="每个候选动作的配对续局次数")
             p.add_argument("--rank-weight", type=float, default=.08)
-            p.add_argument("--replay-rounds", type=int, default=4)
     a = parser.parse_args(argv)
     if a.stage != "eval" and (a.games % 2 or a.seed < 0):
         parser.error("games 必须为偶数，seed 不得为负")
+    zero_ok = ("seed", "guide", "epsilon", "decay", "entropy", "forks",
+               "fast_sims", "score_weight", "ownership_weight", "replay_ratio")
     for key, value in vars(a).items():
         if type(value) in (int, float) and (not np.isfinite(value) or value < 0 or
-                (value == 0 and key not in ("seed", "guide", "epsilon", "decay", "entropy", "forks"))):
+                (value == 0 and key not in zero_ok)):
             parser.error(f"{key} 数值无效")
+    if a.stage != "eval":
+        if not (0 < a.full_prob <= 1):
+            parser.error("full-prob 应在 (0, 1] 内")
+        if a.min_lr > a.lr:
+            parser.error("min-lr 不得大于 lr")
+        if a.replay_rounds < 1:
+            parser.error("replay-rounds 至少为 1")
     if a.stage == "stage2" and (a.decay >= 1 or a.epsilon > 1 or a.replay_rounds < 2):
         parser.error("decay 应小于 1，epsilon 不超过 1，replay-rounds 至少为 2")
     return a
+
+
+def step_schedule(step, a, post):
+    """Deterministic per-round annealing independent of --rounds so resume is exact."""
+    progress = min(1.0, (step - 1) / max(1, a.anneal_rounds - 1)) if a.anneal_rounds > 1 else 0.0
+    lr = a.min_lr + 0.5 * (a.lr - a.min_lr) * (1.0 + math.cos(math.pi * progress))
+    if post:
+        # Reach guide=0 by 75% of anneal_rounds so final rounds match guide=0 inference.
+        guide = a.guide * max(0.0, 1.0 - progress / 0.75)
+        entropy = a.entropy * (1.0 - 0.8 * progress)
+    else:
+        guide = a.guide * (1.0 - 0.5 * progress)
+        entropy = 0.0
+    return lr, guide, entropy
 
 
 def save(path, net, **state):
@@ -77,7 +110,7 @@ def load(path):
 
 
 def initialize(a, device):
-    """Restore exactly one endpoint. Transition from stage 1 carries the AdamW moments."""
+    """Restore exactly one endpoint. Stage 2 starts with fresh AdamW moments for new loss/lr."""
     post = a.stage == "stage2"
     target = a.out / ("latest.pt" if post else "base.pt")
     if target.exists() and not a.resume:
@@ -85,8 +118,8 @@ def initialize(a, device):
     schedule = {k: v for k, v in vars(a).items()
                 if k not in ("device", "out", "resume", "rounds", "threads", "base", "expand_from")}
     schedule["opening_prior_plies"] = OPENING_PLIES
+    schedule["value_weighting"] = "sqrt_outcome_cap2"
     if post:
-        schedule["value_weighting"] = "sqrt_outcome_cap2"
         if target.resolve() == a.base.resolve():
             raise ValueError("输出不能覆盖第一阶段模型")
         base = load(a.base)
@@ -104,32 +137,47 @@ def initialize(a, device):
     net = Net(*config).to(device, memory_format=torch.channels_last)
     if not post and not ck and a.expand_from:
         expand_network(net, load(a.expand_from))
-    opt = torch.optim.AdamW(net.parameters(), lr=a.lr, weight_decay=1e-4)
-    ema = scorer = None
+    scorer = score_head(config[0]).to(device)
+    owner_head = ownership_head(config[0]).to(device)
+    ema = None
     if post:
         if ck is None:
             net.load_state_dict(base["net"])
-            opt.load_state_dict(base["optimizer"])
-            opt.param_groups[0]["lr"] = a.lr
+            if "score_head" in base:
+                try:
+                    scorer.load_state_dict(base["score_head"])
+                except RuntimeError:
+                    pass
+            if "ownership_head" in base:
+                try:
+                    owner_head.load_state_dict(base["ownership_head"])
+                except RuntimeError:
+                    pass
         ema = copy.deepcopy(net).eval().requires_grad_(False)
-        scorer = score_head(config[0]).to(device)
-        opt.add_param_group(dict(params=scorer.parameters(), lr=a.score_lr))
+    opt = torch.optim.AdamW([
+        dict(params=net.parameters(), lr=a.lr),
+        dict(params=list(scorer.parameters()) + list(owner_head.parameters()), lr=a.score_lr),
+    ], weight_decay=1e-4)
     if ck is not None:
         net.load_state_dict(ck["net"])
         opt.load_state_dict(ck["optimizer"])
+        if "score_head" in ck:
+            scorer.load_state_dict(ck["score_head"])
+        if "ownership_head" in ck:
+            owner_head.load_state_dict(ck["ownership_head"])
         if post:
             ema.load_state_dict(ck["ema"])
-            scorer.load_state_dict(ck["score_head"])
-    return target, schedule, net, opt, ema, scorer, ck
+    return target, schedule, net, opt, ema, scorer, owner_head, ck
 
 
 def train(a, device):
-    target, schedule, net, opt, ema, scorer, ck = initialize(a, device)
+    target, schedule, net, opt, ema, scorer, owner_head, ck = initialize(a, device)
     start = ck["step"] if ck else 0
     packed = ck.get("replay", []) if ck else []
     history = [unpack_round(blob) for blob in packed]
     post = ema is not None
-    if post and len(history) != min(start, a.replay_rounds):
+    expected_replay = min(start, a.replay_rounds) if a.replay_rounds > 1 else 0
+    if len(history) != expected_replay:
         raise ValueError("回放轮数与检查点不符")
     if a.rounds < start:
         raise ValueError("目标轮数小于已完成轮数")
@@ -144,8 +192,10 @@ def train(a, device):
     log(f"device={device} start={start} target={a.rounds} config={net.config} {schedule}")
     for step in range(start+1, a.rounds+1):
         begin = time.monotonic()
+        lr, step_guide, step_entropy = step_schedule(step, a, post)
+        opt.param_groups[0]["lr"] = lr
         rng = np.random.default_rng(a.seed + step + (1000000 if post else 0))
-        exploration = dict(guide=a.guide)
+        exploration = dict(guide=step_guide, fast_sims=a.fast_sims, full_prob=a.full_prob)
         if post:
             exploration.update(temperature=a.temperature, epsilon=a.epsilon)
         forks = []
@@ -153,26 +203,34 @@ def train(a, device):
         if post and a.forks:
             exploration.update(forks=forks, forks_per_game=a.forks, fork_rng=pair_rng)
         data, margins, capped = play(net, ema, a.games, a.sims, rng, **exploration)
-        black = sum(int(x[4, 0, 0]) for x, *_ in data)
+        black = sum(int(row[0][4, 0, 0]) for row in data)
         targets = np.stack([row[1] for row in data])
-        mixed = with_replay(data, history, a.replay_rounds, rng) if post else data
+        full_ratio = (float(np.mean([row[5] > 0 for row in data]))
+                      if len(data[0]) >= 6 else 1.0)
+        mixed = with_replay(data, history, a.replay_rounds, rng, ratio=a.replay_ratio)
         pairs = []
         if forks:
             rollout_rng = np.random.default_rng(a.seed + step + 3000000)
             pairs = compare(forks, ema, a.rollouts, rollout_rng)
-        p, v, h, loss, mae, rank = optimize(net, opt, mixed, a, rng, scorer, pairs, pair_rng)
-        extra = {}
-        stats = ""
+        p, v, h, loss, mae, rank, own = optimize(
+            net, opt, mixed, a, rng, scorer, pairs, pair_rng,
+            owner_head=owner_head, freeze_bn=post, entropy_weight=step_entropy,
+        )
+        if a.replay_rounds > 1:
+            packed = (packed + [pack_round(data)])[-a.replay_rounds:]
+        else:
+            packed = []
+        extra = dict(score_head=scorer.state_dict(), ownership_head=owner_head.state_dict(), replay=packed)
+        black_wins = int((margins[::2] > 0).sum() + (margins[1::2] < 0).sum())
+        stats = (f" black_wins={black_wins}/{a.games} lr={lr:.6f} guide={step_guide:.2f} full={full_ratio:.1%}"
+                 f" replay={len(mixed)-len(data)} pool_rounds={len(history)}"
+                 f" score_loss={loss:.4f} score_mae={mae:.2f} own={own:.4f}")
         if post:
             ema_step(ema, net, a.decay)
-            packed = (packed+[pack_round(data)])[-a.replay_rounds:]
-            extra = dict(ema=ema.state_dict(), score_head=scorer.state_dict(), replay=packed)
-            black_wins = (margins[::2] > 0).sum() + (margins[1::2] < 0).sum()
-            stats = (f" black_wins={black_wins}/{a.games} vs_ema={(margins > 0).mean():.1%}"
-                     f" replay={len(mixed)-len(data)}"
-                     f" forks={len(forks)} continuations={2*len(forks)*a.rollouts}"
-                     f" pairs={len(pairs)} rank={rank:.4f}"
-                     f" pool_rounds={len(history)} score_loss={loss:.4f} score_mae={mae:.2f}")
+            extra["ema"] = ema.state_dict()
+            stats += (f" vs_ema={(margins > 0).mean():.1%}"
+                      f" forks={len(forks)} continuations={2*len(forks)*a.rollouts}"
+                      f" pairs={len(pairs)} rank={rank:.4f}")
         save(target, net, stage=a.stage, step=step, schedule=schedule,
              optimizer=opt.state_dict(), device=str(device), **extra)
         log(f"step={step}/{a.rounds} samples={len(data)} black={black} white={len(data)-black}"

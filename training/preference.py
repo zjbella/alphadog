@@ -50,8 +50,9 @@ def finish(boards, ema, rng):
             ids = active[start:start + 128]
             x = np.stack([boards[i].features() for i in ids])
             inputs = torch.as_tensor(x, dtype=torch.float32, device=device)
-            logits, _ = ema(inputs.contiguous(memory_format=torch.channels_last))
-            for i, features, row in zip(ids, x, logits.cpu().numpy()):
+            with torch.autocast("cuda", enabled=device.type == "cuda"):
+                logits, _ = ema(inputs.contiguous(memory_format=torch.channels_last))
+            for i, features, row in zip(ids, x, logits.float().cpu().numpy()):
                 node = Node(boards[i])
                 # expand masks illegal points and applies the shared opening rule.
                 node.expand(features, row, 0., False, None, 0.)

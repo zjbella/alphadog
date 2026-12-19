@@ -19,7 +19,9 @@ using namespace go19;
 
 namespace {
 
-constexpr float C_PUCT = 2.0f;
+constexpr float C_PUCT = 1.5f;
+constexpr float FPU_RED_ROOT = 0.10f;
+constexpr float FPU_RED_NODE = 0.25f;
 constexpr int OPENING_PLIES = 32;
 constexpr int32_t DEFAULT_MAX_NODES = 200000;
 constexpr int32_t COMPACT_NODE_THRESHOLD = 1024;
@@ -57,6 +59,7 @@ struct MCTSNode {
     int32_t total = 0;
     float sum_value = 0.0f;
     float fpu = 0.0f;
+    float explored_prior = 0.0f;
 };
 
 struct PendingLeaf {
@@ -208,7 +211,8 @@ struct MCTSTree {
                 base_p[k] = edges[r.first_edge + k].raw_prior;
             }
         }
-        std::gamma_distribution<float> gamma_dist(0.3f, 1.0f);
+        const float alpha = std::min(0.3f, 10.83f / static_cast<float>(std::max<int>(1, r.num_edges)));
+        std::gamma_distribution<float> gamma_dist(alpha, 1.0f);
         float noise_buf[ACTIONS];
         float sum = 0.0f;
         for (int k = 0; k < r.num_edges; ++k) {
@@ -231,6 +235,9 @@ struct MCTSTree {
             int32_t e_idx = path[i].second;
             MCTSNode& u = nodes[u_idx];
             MCTSEdge& e = edges[e_idx];
+            if (e.n == 0) {
+                u.explored_prior += e.raw_prior;
+            }
             e.w += value;
             e.n += 1;
             e.q = e.w / static_cast<float>(e.n);
@@ -250,9 +257,12 @@ struct MCTSTree {
         while (nodes[u_idx].expanded) {
             MCTSNode& u = nodes[u_idx];
             if (u.num_edges == 0) break;
-            const float untried = (u.total > 0)
+            const float base_v = (u.total > 0)
                 ? (u.sum_value / static_cast<float>(u.total))
                 : u.fpu;
+            const float fpu_red = (u_idx == root_idx) ? FPU_RED_ROOT : FPU_RED_NODE;
+            const float explored = std::min(1.0f, std::max(0.0f, u.explored_prior));
+            const float untried = base_v - fpu_red * std::sqrt(explored);
             const float explore = C_PUCT * std::sqrt(1.0f + static_cast<float>(u.total));
 
             int32_t best_e = u.first_edge;
@@ -533,7 +543,7 @@ void mcts_prepare_batch(
     void** handles,
     const Board* boards,
     int count,
-    int noise,
+    const int* noise_flags,
     float temperature,
     uint64_t seed
 ) {
@@ -543,7 +553,7 @@ void mcts_prepare_batch(
         t->sync_board(boards[i]);
         MCTSNode& r = t->nodes[t->root_idx];
         if (r.expanded) {
-            if (noise) {
+            if (noise_flags[i]) {
                 t->apply_root_dirichlet(tls_batch.rng, temperature);
             } else {
                 t->restore_root_clean_priors();
@@ -558,7 +568,7 @@ void mcts_prepare_batch(
 int mcts_select_batch(
     void** handles,
     int count,
-    int target_sims,
+    const int* target_sims,
     int early_stop,
     int dynamic_budget,
     int* done_sims,
@@ -574,7 +584,7 @@ int mcts_select_batch(
         const bool root_was_expanded = (t->nodes[t->root_idx].expanded != 0);
 
         if (root_was_expanded &&
-            t->should_stop(done_sims[i], target_sims, early_stop != 0, dynamic_budget != 0)) {
+            t->should_stop(done_sims[i], target_sims[i], early_stop != 0, dynamic_budget != 0)) {
             finished[i] = 1;
             continue;
         }
@@ -589,7 +599,7 @@ int mcts_select_batch(
             tls_batch.pending.push_back(leaf);
             num_pending++;
         } else if (t->nodes[t->root_idx].expanded &&
-                   t->should_stop(done_sims[i], target_sims, early_stop != 0, dynamic_budget != 0)) {
+                   t->should_stop(done_sims[i], target_sims[i], early_stop != 0, dynamic_budget != 0)) {
             finished[i] = 1;
         }
     }
@@ -604,9 +614,9 @@ void mcts_expand_batch(
     const float* values,
     int num_pending,
     float guide,
-    int noise,
+    const int* noise_flags,
     float temperature,
-    int target_sims,
+    const int* target_sims,
     int early_stop,
     int dynamic_budget,
     const int* done_sims,
@@ -621,11 +631,11 @@ void mcts_expand_batch(
             logits + static_cast<size_t>(k) * ACTIONS,
             values[k],
             guide,
-            noise != 0,
+            noise_flags[leaf.tree_slot] != 0,
             temperature,
             tls_batch.rng
         );
-        if (t->should_stop(done_sims[leaf.tree_slot], target_sims, early_stop != 0, dynamic_budget != 0)) {
+        if (t->should_stop(done_sims[leaf.tree_slot], target_sims[leaf.tree_slot], early_stop != 0, dynamic_budget != 0)) {
             finished[leaf.tree_slot] = 1;
         }
     }
