@@ -377,6 +377,11 @@ struct MCTSTree {
                     if (attach_scale > 0.0f && (tf & TACT_ADJ_ENEMY) && !f_capture[a] && !f_escape[a]) {
                         l -= 2.5f * attach_scale;
                     }
+                    if (tf & TACT_LADDER_DEAD) {
+                        // Softly discourage running out a mathematically proven dead ladder
+                        // (kept soft rather than hard-pruned so rare ko threats remain legal).
+                        l -= 3.5f;
+                    }
                     if (guide > 0.0f) {
                         float bonus = 3.5f * static_cast<float>(f_capture[a])
                                     + 1.8f * static_cast<float>(f_escape[a])

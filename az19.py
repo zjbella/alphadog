@@ -46,6 +46,11 @@ class Board(C.Structure):
         lib.legal_mask(self, out.ctypes.data)
         return out
 
+    def ladder_dead_mask(self):
+        out = np.empty(P, dtype=np.int8)
+        lib.ladder_dead_mask(self, out.ctypes.data)
+        return out
+
     def child(self, a, checked=True):
         if not 0 <= a <= P or self.over or (checked and a != P and not lib.is_legal_move(self, int(a))):
             raise ValueError("非法落子")
@@ -70,7 +75,8 @@ lib.features.argtypes = [C.POINTER(Board), C.c_void_p]
 lib.advance.argtypes = [C.POINTER(Board), C.c_int]
 lib.is_legal_move.argtypes = [C.POINTER(Board), C.c_int]
 lib.legal_mask.argtypes = [C.POINTER(Board), C.c_void_p]
-lib.features.restype = lib.advance.restype = lib.legal_mask.restype = None
+lib.ladder_dead_mask.argtypes = [C.POINTER(Board), C.c_void_p]
+lib.features.restype = lib.advance.restype = lib.legal_mask.restype = lib.ladder_dead_mask.restype = None
 lib.is_legal_move.restype = C.c_int
 lib.margin.argtypes = [C.POINTER(Board)]
 lib.margin.restype = C.c_double
@@ -279,6 +285,9 @@ class Node:
         # Same dynamic opening prior for both colors and all opponents. Never force a move.
         if b.ply < OPENING_PLIES:
             logits[:P] += _dynamic_opening_bias(b.ply, f)
+        dead_ladder = b.ladder_dead_mask()
+        if dead_ladder.any():
+            logits[:P] -= 3.5 * dead_ladder
         if guide:
             mid = 0.0 if b.ply < 16 else ((b.ply - 16) / 16.0 if b.ply < 32 else 1.0)
             logits[:P] += guide*(3.5*f[7]+1.8*f[8]+.65*mid*f[10])

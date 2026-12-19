@@ -18,6 +18,7 @@ constexpr uint8_t TACT_ATARI_ENEMY = 1 << 0;
 constexpr uint8_t TACT_SELF_ATARI  = 1 << 1;
 constexpr uint8_t TACT_OPEN_AREA   = 1 << 2;
 constexpr uint8_t TACT_ADJ_ENEMY   = 1 << 3;
+constexpr uint8_t TACT_LADDER_DEAD = 1 << 4;
 
 // C ABI compatible board snapshot shared with Python ctypes.
 struct Board {
@@ -588,8 +589,130 @@ struct FastBoard {
         return static_cast<double>(black_area - white_area) - 7.5;
     }
 
+    // Deterministic ladder solver (征子计算器):
+    // Checks whether `target_stone` (belonging to `esc_color`) is captured in a forced ladder.
+    static bool ladder_escaper_escapes(const FastBoard& b, int target_stone, int esc_color,
+                                       int depth, int& budget) {
+        int g = b.gid[target_stone];
+        if (g < 0 || b.cells[target_stone] != esc_color) return false;
+        int libs = b.group_lib_cnt[g];
+        if (libs >= 2) return true;
+        if (depth <= 0 || budget <= 0) return true; // Conservative: assume escaped if inconclusive.
+
+        // 1. Check counter-captures of any adjacent 1-liberty hunter group.
+        const Grid& gr = grid();
+        int checked_eg[8];
+        int n_checked = 0;
+        int head = b.group_head[g];
+        int s = head;
+        do {
+            for (int k = 0; k < gr.count[s]; ++k) {
+                int nb = gr.around[s][k];
+                if (b.cells[nb] == -esc_color) {
+                    int eg = b.gid[nb];
+                    if (b.group_lib_cnt[eg] == 1) {
+                        bool dup = false;
+                        for (int m = 0; m < n_checked; ++m) {
+                            if (checked_eg[m] == eg) { dup = true; break; }
+                        }
+                        if (!dup && n_checked < 8) {
+                            checked_eg[n_checked++] = eg;
+                            int cap_pt = b.group_libs[eg].first_bit();
+                            if (cap_pt >= 0 && b.is_legal(cap_pt)) {
+                                budget--;
+                                FastBoard nb2;
+                                nb2.copy_from(b);
+                                nb2.play(cap_pt);
+                                int ng = nb2.gid[target_stone];
+                                if (ng >= 0) {
+                                    int nlibs = nb2.group_lib_cnt[ng];
+                                    if (nlibs >= 3) return true;
+                                    if (nlibs == 2 && !ladder_hunter_wins(nb2, target_stone, esc_color, depth - 1, budget)) {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            s = b.next_stone[s];
+        } while (s != head);
+
+        // 2. Extend on the single remaining liberty.
+        int lib = b.group_libs[g].first_bit();
+        if (lib < 0 || !b.is_legal(lib)) return false;
+        budget--;
+        FastBoard nb;
+        nb.copy_from(b);
+        nb.play(lib);
+        int ng = nb.gid[target_stone];
+        if (ng < 0) return false;
+        int nlibs = nb.group_lib_cnt[ng];
+        if (nlibs <= 1) return false;
+        if (nlibs >= 3) return true;
+        return !ladder_hunter_wins(nb, target_stone, esc_color, depth - 1, budget);
+    }
+
+    static bool ladder_hunter_wins(const FastBoard& b, int target_stone, int esc_color,
+                                   int depth, int& budget) {
+        int g = b.gid[target_stone];
+        if (g < 0 || b.cells[target_stone] != esc_color) return true;
+        int libs = b.group_lib_cnt[g];
+        if (libs <= 1) return true;
+        if (libs >= 3) return false;
+        if (depth <= 0 || budget <= 0) return false; // Conservative: do not falsely claim dead.
+
+        int cand[2];
+        int nc = 0;
+        b.group_libs[g].for_each_bit([&](int pt) {
+            if (nc < 2) cand[nc++] = pt;
+        });
+        if (nc < 2) return true;
+
+        // Heuristic ordering: prefer blocking the liberty closer to center (more open neighbors)
+        // so the working atari is tried first.
+        const Grid& gr = grid();
+        int score0 = 0, score1 = 0;
+        for (int k = 0; k < gr.count[cand[0]]; ++k) if (b.cells[gr.around[cand[0]][k]] == 0) score0++;
+        for (int k = 0; k < gr.count[cand[1]]; ++k) if (b.cells[gr.around[cand[1]][k]] == 0) score1++;
+        if (score1 > score0) std::swap(cand[0], cand[1]);
+
+        for (int i = 0; i < 2; ++i) {
+            int m = cand[i];
+            if (!b.is_legal(m)) continue;
+            budget--;
+            FastBoard nb;
+            nb.copy_from(b);
+            nb.play(m);
+            int ng = nb.gid[target_stone];
+            if (ng < 0) return true;
+            // If hunter's move put itself in 1-lib atari, escaper captures it immediately.
+            int mg = nb.gid[m];
+            if (mg >= 0 && nb.group_lib_cnt[mg] <= 1) continue;
+            if (!ladder_escaper_escapes(nb, target_stone, esc_color, depth - 1, budget)) {
+                return true;
+            }
+            if (budget <= 0) return false;
+        }
+        return false;
+    }
+
+    // Returns true if playing `a` (which extends an atari group to exactly 2 liberties)
+    // is caught in a forced dead ladder.
+    bool is_dead_ladder_move(int a) const {
+        int us = turn();
+        FastBoard nb;
+        nb.copy_from(*this);
+        nb.play(a);
+        int g = nb.gid[a];
+        if (g < 0 || nb.group_lib_cnt[g] != 2) return false;
+        int budget = 64;
+        return ladder_hunter_wins(nb, a, us, 44, budget);
+    }
+
     // Extract 11 neural input planes (and optional tactical soft-prior flags) with zero BFS.
-    // Plane 8 (escape) is refined: only marks genuine atari escapes leaving >= 2 liberties.
+    // Plane 8 (escape) is refined: only marks genuine atari escapes (>=2 libs & not a dead ladder).
     void extract_features(int8_t* x, uint8_t* tact = nullptr) const {
         const Grid& g = grid();
         std::memset(x, 0, P * PLANES);
@@ -680,18 +803,19 @@ struct FastBoard {
             x[9 * P + a] = eye ? 1 : 0;
             x[10 * P + a] = (empty_cnt >= 2) ? 1 : 0;
 
-            // Exact post-move liberty check (>= 2 libs?) via Bitboard union.
+            // Exact post-move liberty check (>= 2 libs?) via Bitboard union + ladder solver.
             if (adj_friendly_atari || tact != nullptr) {
                 bool has_two_post = (empty_cnt >= 2);
-                if (!has_two_post && (nf > 0 || capture)) {
+                int exact_post_libs = -1;
+                if (adj_friendly_atari || (!has_two_post && (nf > 0 || capture))) {
                     Bitboard post = g.neighbor_bb[a];
                     post &= empty_bb;
                     for (int m = 0; m < nf; ++m) {
                         post |= group_libs[fgs[m]];
                     }
                     post.clear(a);
-                    if (capture && !post.has_at_least_two()) {
-                        for (int m = 0; m < ncap && !post.has_at_least_two(); ++m) {
+                    if (capture && (!post.has_at_least_two() || adj_friendly_atari)) {
+                        for (int m = 0; m < ncap; ++m) {
                             int head = group_head[caps[m]];
                             int s = head;
                             do {
@@ -709,15 +833,24 @@ struct FastBoard {
                                         }
                                     }
                                 }
-                                if (post.has_at_least_two()) break;
                                 s = next_stone[s];
                             } while (s != head);
                         }
                     }
-                    has_two_post = post.has_at_least_two();
+                    if (adj_friendly_atari) {
+                        exact_post_libs = post.count();
+                        has_two_post = (exact_post_libs >= 2);
+                    } else {
+                        has_two_post = post.has_at_least_two();
+                    }
                 }
 
-                if (adj_friendly_atari && has_two_post) {
+                bool dead_ladder = false;
+                if (adj_friendly_atari && exact_post_libs == 2) {
+                    dead_ladder = is_dead_ladder_move(a);
+                }
+
+                if (adj_friendly_atari && has_two_post && !dead_ladder) {
                     x[8 * P + a] = 1;
                 }
                 if (tact) {
@@ -726,6 +859,7 @@ struct FastBoard {
                     if (!has_two_post && !capture) flags |= TACT_SELF_ATARI;
                     if (compute_open && !g.radius2_bb[a].intersects(occupied)) flags |= TACT_OPEN_AREA;
                     if (adj_enemy) flags |= TACT_ADJ_ENEMY;
+                    if (dead_ladder) flags |= TACT_LADDER_DEAD;
                     tact[a] = flags;
                 }
             }

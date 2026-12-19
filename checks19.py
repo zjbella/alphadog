@@ -81,18 +81,69 @@ class Rules(unittest.TestCase):
             replay_board([180, 180])
 
     def test_refined_true_escape_feature(self):
-        # Corner black stone at (0,0)=0 surrounded by white at (0,1)=1; only liberty is (1,0)=19.
-        # Case 1: (1,0)=19 has two empty neighbors (1,1)=20 and (2,0)=38 -> genuine escape (plane 8 == 1).
+        # Center black stone at (5,5) in atari (surrounded on 3 sides by white), only liberty is (5,4).
+        # Extending to (5,4) gives 3 liberties -> genuine escape (plane 8 == 1, NOT a ladder).
         b = Board.start()
-        b.cells[0] = 1
-        b.cells[1] = -1
+        b.cells[5 * 19 + 5] = 1
+        for r, c in ((4, 5), (6, 5), (5, 6)):
+            b.cells[r * 19 + c] = -1
         f = b.features()
-        self.assertEqual(f[8].flat[19], 1)
-        # Case 2: white also occupies (1,1)=20 -> playing (1,0)=19 leaves only 1 liberty (2,0)=38 -> self-atari, NOT genuine escape (plane 8 == 0).
-        b.cells[20] = -1
-        f2 = b.features()
+        self.assertEqual(f[8].flat[5 * 19 + 4], 1)
+        # Corner black stone at (0,0) with white at (0,1) and (1,1): playing (1,0) leaves only 1 lib -> self-atari (plane 8 == 0).
+        b2 = Board.start()
+        b2.cells[0] = 1
+        b2.cells[1] = -1
+        b2.cells[20] = -1
+        f2 = b2.features()
         self.assertEqual(f2[6].flat[19], 1)
         self.assertEqual(f2[8].flat[19], 0)
+
+    def test_ladder_solver_dead_vs_broken(self):
+        # Classic diagonal ladder: White at (10,10) in atari from Black at (10,9),(11,10),(9,11);
+        # actually put Black at (11,10),(10,9),(11,11) and White at (10,10) with Black at (9,10)?
+        # Exact standard 1-stone ladder setup (White to play, White stone at (10,10) has 1 liberty at (9,10)):
+        # White: (10,10); Black: (11,10), (10,9), (10,11) -> wait, that's 3 sides, extending to (9,10) gives 3 libs.
+        # For a 2-lib ladder start: White (10,10) + (10,11) has 1 lib at (9,11):
+        # Surround (10,10),(10,11) with Black at (10,9),(11,10),(11,11),(10,12),(9,10) -> only lib is (9,11).
+        # When White extends to (9,11), White gets 2 libs: (8,11) and (9,12) -> diagonal ladder toward top-right!
+        def make_ladder(breaker=None):
+            b = Board.start()
+            b.ply = 1  # White's turn (-1)
+            for r, c in ((10, 10), (10, 11)):
+                b.cells[r * 19 + c] = -1
+            for r, c in ((10, 9), (11, 10), (11, 11), (10, 12), (9, 10)):
+                b.cells[r * 19 + c] = 1
+            if breaker is not None:
+                br, bc = breaker
+                b.cells[br * 19 + bc] = -1
+            return b
+
+        esc = 9 * 19 + 11
+        # Case 1: No ladder breaker -> dead ladder to the top-right edge!
+        b_dead = make_ladder()
+        self.assertEqual(b_dead.ladder_dead_mask()[esc], 1)
+        self.assertEqual(b_dead.features()[8].flat[esc], 0)
+
+        # Case 2: Friendly White ladder breaker at (5,15) in the ladder's path -> ladder escapes!
+        b_alive = make_ladder(breaker=(5, 15))
+        self.assertEqual(b_alive.ladder_dead_mask()[esc], 0)
+        self.assertEqual(b_alive.features()[8].flat[esc], 1)
+
+        # Case 3: Search applies strong soft penalty to dead ladder move (keeps it >0, never hard-pruned,
+        # but dramatically lower than when the ladder is broken).
+        class ZeroNet(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.p = torch.nn.Parameter(torch.zeros(1))
+            def forward(self, x):
+                n = x.shape[0]
+                return torch.zeros(n, P + 1), torch.zeros(n)
+
+        znet = ZeroNet().eval()
+        p_dead = search([b_dead], znet, 1, np.random.default_rng(0))[0][3]
+        p_alive = search([b_alive], znet, 1, np.random.default_rng(0))[0][3]
+        self.assertGreater(p_dead[esc], 0.0)
+        self.assertLess(p_dead[esc], p_alive[esc] * 0.1)
 
 
 class Neural(unittest.TestCase):

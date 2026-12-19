@@ -107,6 +107,18 @@ void legal_mask(const Board& b, int8_t* out) {
     }
 }
 
+void ladder_dead_mask(const Board& b, int8_t* out) {
+    std::memset(out, 0, P);
+    if (b.over()) return;
+    const FastBoard& fb = tls_cache.get(b);
+    int8_t dummy[PLANES * P];
+    uint8_t tact[P];
+    fb.extract_features(dummy, tact);
+    for (int a = 0; a < P; ++a) {
+        if (tact[a] & TACT_LADDER_DEAD) out[a] = 1;
+    }
+}
+
 // Internal transition: callers validate moves first.
 void advance(Board& b, int a) {
     const FastBoard& next = tls_cache.play_and_cache(b, a);

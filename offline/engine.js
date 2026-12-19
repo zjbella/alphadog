@@ -65,7 +65,83 @@ function move(b,a){
   }
   return next
 }
-function features(b){
+function legalAt(b,a){
+  if(b.cells[a] || b.ko===a)return false
+  const gs=groups(b), us=b.turn
+  for(const j of around[a]){
+    if(!b.cells[j])return true
+    if(b.cells[j]===us){if(gs[j].liberties>1)return true}
+    else if(gs[j].liberties===1)return true
+  }
+  return false
+}
+function groupLibPts(b,g){
+  const pts=[]
+  for(const j of g.border)if(!b.cells[j])pts.push(j)
+  return pts
+}
+function ladderEscaperEscapes(b,target,escColor,depth,state){
+  if(b.cells[target]!==escColor)return false
+  const gs=groups(b), g=gs[target]
+  if(g.liberties>=2)return true
+  if(depth<=0 || state.budget<=0)return true
+  // Counter-capture check on adjacent 1-liberty hunter groups.
+  const seen=new Set()
+  for(const s of g.points){
+    for(const nb of around[s]){
+      if(b.cells[nb]===-escColor){
+        const eg=gs[nb]
+        if(eg.liberties===1 && !seen.has(eg)){
+          seen.add(eg)
+          const cap=groupLibPts(b,eg)[0]
+          if(cap!==undefined && legalAt(b,cap)){
+            state.budget--
+            const nb2=move(b,cap), ng=groups(nb2)[target]
+            if(ng && nb2.cells[target]===escColor){
+              if(ng.liberties>=3)return true
+              if(ng.liberties===2 && !ladderHunterWins(nb2,target,escColor,depth-1,state))return true
+            }
+          }
+        }
+      }
+    }
+  }
+  const lib=groupLibPts(b,g)[0]
+  if(lib===undefined || !legalAt(b,lib))return false
+  state.budget--
+  const nb=move(b,lib), ng=groups(nb)[target]
+  if(!ng || nb.cells[target]!==escColor || ng.liberties<=1)return false
+  if(ng.liberties>=3)return true
+  return !ladderHunterWins(nb,target,escColor,depth-1,state)
+}
+function ladderHunterWins(b,target,escColor,depth,state){
+  if(b.cells[target]!==escColor)return true
+  const g=groups(b)[target]
+  if(g.liberties<=1)return true
+  if(g.liberties>=3)return false
+  if(depth<=0 || state.budget<=0)return false
+  const cands=groupLibPts(b,g)
+  if(cands.length<2)return true
+  const s0=around[cands[0]].reduce((a,j)=>a+(!b.cells[j]?1:0),0)
+  const s1=around[cands[1]].reduce((a,j)=>a+(!b.cells[j]?1:0),0)
+  if(s1>s0){const t=cands[0];cands[0]=cands[1];cands[1]=t}
+  for(const m of cands){
+    if(!legalAt(b,m))continue
+    state.budget--
+    const nb=move(b,m), ngs=groups(nb)
+    if(nb.cells[target]!==escColor)return true
+    if(ngs[m].liberties<=1)continue
+    if(!ladderEscaperEscapes(nb,target,escColor,depth-1,state))return true
+    if(state.budget<=0)return false
+  }
+  return false
+}
+function isDeadLadderMove(b,a){
+  const us=b.turn, nb=move(b,a), ng=groups(nb)[a]
+  if(!ng || ng.liberties!==2)return false
+  return ladderHunterWins(nb,a,us,44,{budget:64})
+}
+function features(b,deadOut){
   const x=new Float32Array(11*P), gs=groups(b), us=b.turn
   for(let i=0;i<P;i++){
     x[i]=b.cells[i]===us
@@ -75,13 +151,13 @@ function features(b){
     x[4*P+i]=us===1
     x[5*P+i]=b.passes>0
     if(b.cells[i] || b.ko===i)continue
-    let empty=0, connected=false, capture=false, escape=false, eye=true
+    let empty=0, connected=false, capture=false, adjAtari=false, eye=true
     for(const j of around[i]){
       if(b.cells[j]!==us)eye=false
       if(!b.cells[j])empty++
       else if(b.cells[j]===us){
         if(gs[j].liberties>1)connected=true
-        if(gs[j].liberties===1)escape=true
+        if(gs[j].liberties===1)adjAtari=true
       }else if(gs[j].liberties===1)capture=true
     }
     if(eye){
@@ -92,8 +168,18 @@ function features(b){
       }
       eye=bad<(around[i].length===4?2:1)
     }
-    x[6*P+i]=empty>0 || connected || capture
+    const legal=empty>0 || connected || capture
+    x[6*P+i]=legal
     x[7*P+i]=capture
+    let escape=false
+    if(legal && adjAtari){
+      const nb=move(b,i), nlibs=groups(nb)[i].liberties
+      if(nlibs>=2){
+        const dead=(nlibs===2) && isDeadLadderMove(b,i)
+        if(dead){if(deadOut)deadOut[i]=1}
+        else escape=true
+      }
+    }
     x[8*P+i]=escape
     x[9*P+i]=eye
     x[10*P+i]=empty>=2
@@ -163,7 +249,8 @@ function isOpen5x5(cells,i){
   return true
 }
 function expand(b){
-  const x=features(b), [p,value]=infer(x)
+  const deadLadder=new Uint8Array(P)
+  const x=features(b,deadLadder), [p,value]=infer(x)
   const finish=b.passes && score(b)*b.turn>0
   const antiPlies=W.anti_attach_plies||0
   let count=0
@@ -184,6 +271,7 @@ function expand(b){
         for(const j of around[i])if(b.cells[j]===-b.turn){adjEnemy=true;break}
         if(adjEnemy)p[i]-=2.5*(1-b.ply/antiPlies)
       }
+      if(deadLadder[i])p[i]-=3.5
     }
   }
   if(!b.passes && count && b.ply<400)p[P]=-Infinity
