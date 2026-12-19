@@ -32,10 +32,46 @@ def choose_move(ply, pi, visits, prior, rng, training, epsilon, values=None):
     return greedy
 
 
+def _corner_candidates(quadrant):
+    """Classic Go opening points (star, komoku, san-san, mokuhazushi) in one corner quadrant."""
+    base = ((3, 3), (2, 3), (3, 2), (2, 2), (3, 4), (4, 3))
+    flip_r = bool(quadrant & 2)
+    flip_c = bool(quadrant & 1)
+    pts = []
+    for r, c in base:
+        rr = 18 - r if flip_r else r
+        cc = 18 - c if flip_c else c
+        pts.append(rr * 19 + cc)
+    return pts
+
+
+def _sample_corner_opening(rng):
+    """Sample a realistic 2- or 4-move opening occupying distinct empty corners."""
+    n_moves = 4 if rng.random() < 0.7 else 2
+    quads = rng.permutation(4)[:n_moves]
+    b = Board.start()
+    for q in quads:
+        pts = _corner_candidates(int(q))
+        a = int(pts[int(rng.integers(len(pts)))])
+        b = b.child(a, checked=False)
+    return b
+
+
 def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., epsilon=0.,
-         forks=None, forks_per_game=0, fork_rng=None, fast_sims=0, full_prob=1.0):
+         forks=None, forks_per_game=0, fork_rng=None, fast_sims=0, full_prob=1.0,
+         opening_seed_prob=0.0):
     """One synchronized batch with per-actor MCTS tree reuse, PCR, and ownership labels."""
     boards = [Board.start() for _ in range(games)]
+    if training and opening_seed_prob > 0.0 and rng is not None:
+        # Pair-seed half the games with balanced distinct-corner openings so the network
+        # sees real whole-board fuseki while keeping empty-board starts for the remaining games.
+        for i in range(0, games, 2):
+            if rng.random() < opening_seed_prob:
+                seeded = _sample_corner_opening(rng)
+                boards[i] = seeded
+                if i + 1 < games:
+                    boards[i + 1] = Board.from_buffer_copy(seeded)
+    start_plies = [b.ply for b in boards]
     histories = [[] for _ in boards]
     sides = [1 if i%2 == 0 else -1 for i in range(games)]
     use_pcr = bool(training and fast_sims > 0 and fast_sims < sims and full_prob < 1.0)
@@ -98,8 +134,9 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
     for i, b in enumerate(boards):
         if training:
             history = histories[i]
-            if (len(history) != b.ply or len(history) < 2 or
-                    any(board.ply != j for j, (board, *_) in enumerate(history))):
+            sp = start_plies[i]
+            if (len(history) != b.ply - sp or len(history) < 2 or
+                    any(board.ply != sp + j for j, (board, *_) in enumerate(history))):
                 raise RuntimeError(f"第 {i+1} 盘未完整记录双方局面")
             if forks is not None:
                 full_history = [(board, pi) for board, pi, is_full, _ in history if is_full]

@@ -23,11 +23,12 @@ constexpr float C_PUCT = 1.5f;
 constexpr float FPU_RED_ROOT = 0.10f;
 constexpr float FPU_RED_NODE = 0.25f;
 constexpr int OPENING_PLIES = 32;
+constexpr int ANTI_ATTACH_PLIES = 20;
 constexpr int32_t DEFAULT_MAX_NODES = 200000;
 constexpr int32_t COMPACT_NODE_THRESHOLD = 1024;
 constexpr size_t COMPACT_EDGE_THRESHOLD = 65536;
 
-inline float opening_bias_at(int a) {
+inline float opening_bias_at(int a, bool is_open) {
     const int r = a / 19;
     const int c = a % 19;
     const int er = std::min(r, 18 - r);
@@ -36,8 +37,10 @@ inline float opening_bias_at(int a) {
     const int far = std::max(er, ec);
     if (near == 0) return -6.0f;
     if (near == 1) return -3.0f;
-    if (near <= 3 && far <= 3) return 3.0f;
-    if (near <= 3) return 1.0f;
+    if (!is_open) return 0.0f;
+    if ((near == 3 && far == 3) || (near == 2 && far == 3)) return 3.5f;
+    if ((near == 2 && far == 2) || (near <= 3 && far == 4)) return 2.5f;
+    if (near <= 3) return 1.2f;
     return 0.0f;
 }
 
@@ -356,20 +359,29 @@ struct MCTSTree {
         const float opening_scale = (leaf.ply < OPENING_PLIES)
             ? (1.0f - static_cast<float>(leaf.ply) / static_cast<float>(OPENING_PLIES))
             : 0.0f;
+        const float attach_scale = (leaf.ply < ANTI_ATTACH_PLIES)
+            ? (1.0f - static_cast<float>(leaf.ply) / static_cast<float>(ANTI_ATTACH_PLIES))
+            : 0.0f;
+        const float mid_guide_scale = (leaf.ply < 16)
+            ? 0.0f
+            : (leaf.ply < 32 ? static_cast<float>(leaf.ply - 16) / 16.0f : 1.0f);
         if (!leaf.pass_to_win) {
             for (int a = 0; a < P; ++a) {
                 if (f_legal[a] && !f_eye[a]) {
                     any_board_move = true;
                     float l = logits[a];
+                    const uint8_t tf = leaf.tact[a];
                     if (opening_scale > 0.0f) {
-                        l += opening_scale * opening_bias_at(a);
+                        l += opening_scale * opening_bias_at(a, (tf & TACT_OPEN_AREA) != 0);
+                    }
+                    if (attach_scale > 0.0f && (tf & TACT_ADJ_ENEMY) && !f_capture[a] && !f_escape[a]) {
+                        l -= 2.5f * attach_scale;
                     }
                     if (guide > 0.0f) {
-                        uint8_t tf = leaf.tact[a];
                         float bonus = 3.5f * static_cast<float>(f_capture[a])
                                     + 1.8f * static_cast<float>(f_escape[a])
-                                    + 0.65f * static_cast<float>(f_twolib[a]);
-                        if (tf & TACT_ATARI_ENEMY) bonus += 1.0f;
+                                    + 0.65f * mid_guide_scale * static_cast<float>(f_twolib[a]);
+                        if (tf & TACT_ATARI_ENEMY) bonus += 1.0f * mid_guide_scale;
                         if (tf & TACT_SELF_ATARI)  bonus -= 1.2f;
                         l += guide * bonus;
                     }

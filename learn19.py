@@ -51,6 +51,8 @@ def arguments(argv=None):
         p.add_argument("--score-lr", "--aux-lr", dest="score_lr", type=float, default=.003)
         p.add_argument("--replay-rounds", type=int, default=4 if base else 16)
         p.add_argument("--replay-ratio", type=float, default=1.0 if base else 1.5)
+        p.add_argument("--opening-seed-prob", type=float, default=0.5,
+                       help="训练对局以经典空角开局起步的概率（其余从空盘开始）")
         if base:
             p.add_argument("--expand-from", type=Path, help="扩容旧阶段一网络，重新初始化 AdamW")
             p.add_argument("--channels", type=int, default=64)
@@ -68,7 +70,7 @@ def arguments(argv=None):
     if a.stage != "eval" and (a.games % 2 or a.seed < 0):
         parser.error("games 必须为偶数，seed 不得为负")
     zero_ok = ("seed", "guide", "epsilon", "decay", "entropy", "forks",
-               "fast_sims", "score_weight", "ownership_weight", "replay_ratio")
+               "fast_sims", "score_weight", "ownership_weight", "replay_ratio", "opening_seed_prob")
     for key, value in vars(a).items():
         if type(value) in (int, float) and (not np.isfinite(value) or value < 0 or
                 (value == 0 and key not in zero_ok)):
@@ -76,6 +78,8 @@ def arguments(argv=None):
     if a.stage != "eval":
         if not (0 < a.full_prob <= 1):
             parser.error("full-prob 应在 (0, 1] 内")
+        if a.opening_seed_prob > 1:
+            parser.error("opening-seed-prob 不得大于 1")
         if a.min_lr > a.lr:
             parser.error("min-lr 不得大于 lr")
         if a.replay_rounds < 1:
@@ -134,7 +138,13 @@ def initialize(a, device):
     ck = load(target) if a.resume else None
     if ck is not None and (ck.get("stage") != a.stage or ck.get("schedule") != schedule):
         raise ValueError("续训需要相同阶段、起点和训练配置")
-    net = Net(*config).to(device, memory_format=torch.channels_last)
+    if post:
+        has_gp = "global_fc.weight" in base["net"]
+    elif ck is not None:
+        has_gp = "global_fc.weight" in ck["net"]
+    else:
+        has_gp = True
+    net = Net(*config, global_pool=has_gp).to(device, memory_format=torch.channels_last)
     if not post and not ck and a.expand_from:
         expand_network(net, load(a.expand_from))
     scorer = score_head(config[0]).to(device)
@@ -195,7 +205,10 @@ def train(a, device):
         lr, step_guide, step_entropy = step_schedule(step, a, post)
         opt.param_groups[0]["lr"] = lr
         rng = np.random.default_rng(a.seed + step + (1000000 if post else 0))
-        exploration = dict(guide=step_guide, fast_sims=a.fast_sims, full_prob=a.full_prob)
+        exploration = dict(
+            guide=step_guide, fast_sims=a.fast_sims, full_prob=a.full_prob,
+            opening_seed_prob=a.opening_seed_prob,
+        )
         if post:
             exploration.update(temperature=a.temperature, epsilon=a.epsilon)
         forks = []

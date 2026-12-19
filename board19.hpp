@@ -16,6 +16,8 @@ constexpr int PLANES = 11;
 
 constexpr uint8_t TACT_ATARI_ENEMY = 1 << 0;
 constexpr uint8_t TACT_SELF_ATARI  = 1 << 1;
+constexpr uint8_t TACT_OPEN_AREA   = 1 << 2;
+constexpr uint8_t TACT_ADJ_ENEMY   = 1 << 3;
 
 // C ABI compatible board snapshot shared with Python ctypes.
 struct Board {
@@ -125,6 +127,7 @@ struct Grid {
     int diag[P][4]{};
     int diag_count[P]{};
     Bitboard neighbor_bb[P]{};
+    Bitboard radius2_bb[P]{};
     Bitboard all_board{};
     Bitboard not_left_col{};
     Bitboard not_right_col{};
@@ -144,6 +147,14 @@ struct Grid {
                     int ny = y + dy, nx = x + dx;
                     if (ny >= 0 && ny < N && nx >= 0 && nx < N) {
                         diag[a][diag_count[a]++] = ny * N + nx;
+                    }
+                }
+            }
+            for (int dy = -2; dy <= 2; ++dy) {
+                for (int dx = -2; dx <= 2; ++dx) {
+                    int ny = y + dy, nx = x + dx;
+                    if (ny >= 0 && ny < N && nx >= 0 && nx < N) {
+                        radius2_bb[a].set(ny * N + nx);
                     }
                 }
             }
@@ -591,6 +602,10 @@ struct FastBoard {
         if (us == 1) std::memset(x + 4 * P, 1, P);
         if (passes > 0) std::memset(x + 5 * P, 1, P);
 
+        Bitboard occupied = color_bb[0];
+        occupied |= color_bb[1];
+        const bool compute_open = (tact != nullptr && ply < 32);
+
         for (int a = 0; a < P; ++a) {
             int8_t ca = cells[a];
             if (ca != 0) {
@@ -603,6 +618,7 @@ struct FastBoard {
             bool connected = false;
             bool capture = false;
             bool adj_friendly_atari = false;
+            bool adj_enemy = false;
             bool adj_enemy_two_libs = false;
             bool eye = true;
             int empty_cnt = 0;
@@ -631,6 +647,7 @@ struct FastBoard {
                     }
                     if (!dup) fgs[nf++] = id;
                 } else {
+                    adj_enemy = true;
                     if (libs == 1) {
                         capture = true;
                         bool dup = false;
@@ -707,6 +724,8 @@ struct FastBoard {
                     uint8_t flags = 0;
                     if (has_two_post && adj_enemy_two_libs) flags |= TACT_ATARI_ENEMY;
                     if (!has_two_post && !capture) flags |= TACT_SELF_ATARI;
+                    if (compute_open && !g.radius2_bb[a].intersects(occupied)) flags |= TACT_OPEN_AREA;
+                    if (adj_enemy) flags |= TACT_ADJ_ENEMY;
                     tact[a] = flags;
                 }
             }

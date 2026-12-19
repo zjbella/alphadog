@@ -7,7 +7,9 @@ from pathlib import Path
 import torch
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 
-from az19 import Net, OPENING_BIAS, OPENING_PLIES
+from az19 import (
+    ANTI_ATTACH_PLIES, Net, OPENING_BIAS, OPENING_EDGE_PENALTY, OPENING_OPEN_BONUS, OPENING_PLIES,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -21,16 +23,20 @@ def layer(module):
 
 
 def weights(checkpoint):
-    model = Net(*checkpoint["config"]).eval()
+    has_gp = "global_fc.weight" in checkpoint["net"]
+    model = Net(*checkpoint["config"], global_pool=has_gp).eval()
     model.load_state_dict(checkpoint["net"])
 
     def conv(seq, i):
         return layer(fuse_conv_bn_eval(seq[i], seq[i + 1]))
 
-    return {
+    out = {
         "step": checkpoint["step"],
         "plies": OPENING_PLIES,
+        "anti_attach_plies": ANTI_ATTACH_PLIES,
         "opening": encode(OPENING_BIAS),
+        "opening_edge": encode(OPENING_EDGE_PENALTY),
+        "opening_open": encode(OPENING_OPEN_BONUS),
         "stem": conv(model.trunk, 0),
         "blocks": [[conv(block.body, 0), conv(block.body, 3)] for block in model.trunk[3:]],
         "policy": layer(model.policy),
@@ -38,6 +44,10 @@ def weights(checkpoint):
         "hidden": layer(model.value[0]),
         "value": layer(model.value[2]),
     }
+    if has_gp:
+        out["global_fc"] = layer(model.global_fc)
+        out["policy_global"] = layer(model.policy_global)
+    return out
 
 
 def export(source, target):

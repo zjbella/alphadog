@@ -125,6 +125,52 @@ class Neural(unittest.TestCase):
             else:
                 np.testing.assert_allclose(prior, 1/P)
 
+    def test_opening_prior_prefers_empty_corners_over_attaching(self):
+        # After Black plays (3,3), both Python Node.expand and C++ search must prefer
+        # genuinely empty corners like (3,15) over attaching adjacent at (2,3).
+        b = Board.start().child(3 * 19 + 3)
+        node = Node(b)
+        node.expand(b.features(), np.zeros(P + 1, dtype=np.float32), 0., False, None, 0.)
+        self.assertGreater(node.prior[3 * 19 + 15], node.prior[2 * 19 + 3])
+
+        class ZeroNet(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.p = torch.nn.Parameter(torch.zeros(1))
+            def forward(self, x):
+                n = x.shape[0]
+                return torch.zeros(n, P + 1), torch.zeros(n)
+
+        p_cpp = search([b], ZeroNet().eval(), 1, np.random.default_rng(0))[0][3]
+        self.assertGreater(p_cpp[3 * 19 + 15], p_cpp[2 * 19 + 3])
+        np.testing.assert_allclose(p_cpp, node.prior, rtol=1e-5, atol=1e-6)
+
+    def test_global_pooling_reaches_distant_policy(self):
+        torch.manual_seed(7)
+        net = Net(16, 2, global_pool=True).eval()
+        b0 = Board.start()
+        b1 = b0.child(3 * 19 + 3)
+        x = torch.from_numpy(np.stack([b0.features(), b1.features()])).float()
+        with torch.no_grad():
+            logits, _ = net(x)
+        # Opposite corner (15,15) is >20 steps away from (3,3), well beyond 2-block conv radius;
+        # global pooling must transmit signal across the entire 19x19 board.
+        opp = 15 * 19 + 15
+        self.assertNotAlmostEqual(float(logits[0, opp]), float(logits[1, opp]), places=5)
+
+    def test_opening_seed_prob_creates_distinct_corner_openings(self):
+        visits = np.zeros(P + 1, dtype=np.float32)
+        visits[P] = 1
+        seen_plies = []
+        def mock_search(boards, *args):
+            seen_plies.extend(b.ply for b in boards)
+            return [(visits, visits, visits, visits)] * len(boards)
+        with patch("training.selfplay.search", side_effect=mock_search):
+            data, _, _ = play(object(), None, 2, 1, np.random.default_rng(7), opening_seed_prob=1.0)
+        self.assertIn(seen_plies[0], (2, 4))
+        self.assertEqual(seen_plies[0], seen_plies[1])
+        self.assertEqual(len(data), 4)
+
     def test_weighting_keeps_both_sides_and_caps_rare_outcomes(self):
         def game(result):
             return [(Board.start().features(), None, result, 5.5*result),

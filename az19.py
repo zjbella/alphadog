@@ -166,20 +166,37 @@ class Residual(nn.Module):
 
 
 class Net(nn.Module):
-    def __init__(self, channels=64, blocks=4):
+    def __init__(self, channels=64, blocks=4, global_pool=True):
         super().__init__()
         c = channels
         self.config = (channels, blocks)
+        self.use_global_pool = bool(global_pool)
         self.trunk = nn.Sequential(nn.Conv2d(PLANES, c, 3, padding=1, bias=False),
                                    nn.BatchNorm2d(c), nn.ReLU(), *[Residual(c) for _ in range(blocks)])
+        if self.use_global_pool:
+            # KataGo-style global context injection: mid-trunk (after block 0) and before policy head.
+            self.global_fc = nn.Linear(2 * c, c)
+            self.policy_global = nn.Linear(2 * c, c)
         self.policy = nn.Conv2d(c, 1, 1)
         self.skip = nn.Linear(c, 1)
         self.value = nn.Sequential(nn.Linear(c, 32), nn.ReLU(), nn.Linear(32, 1), nn.Tanh())
 
     def forward(self, x, return_features=False):
-        h = self.trunk(x)
-        pooled = h.mean((2, 3))
-        logits = torch.cat((self.policy(h).flatten(1), self.skip(pooled)), 1)
+        if self.use_global_pool:
+            h = self.trunk[2](self.trunk[1](self.trunk[0](x)))
+            h = self.trunk[3](h)
+            g0 = torch.cat((h.mean((2, 3)), h.amax((2, 3))), 1)
+            h = torch.relu(h + self.global_fc(g0)[:, :, None, None])
+            for block in self.trunk[4:]:
+                h = block(h)
+            pooled = h.mean((2, 3))
+            g1 = torch.cat((pooled, h.amax((2, 3))), 1)
+            h_pol = torch.relu(h + self.policy_global(g1)[:, :, None, None])
+        else:
+            h = self.trunk(x)
+            pooled = h.mean((2, 3))
+            h_pol = h
+        logits = torch.cat((self.policy(h_pol).flatten(1), self.skip(pooled)), 1)
         value = self.value(pooled).flatten()
         if return_features:
             return logits, value, h
@@ -188,24 +205,56 @@ class Net(nn.Module):
 
 def load_net(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=True)
-    model = Net(*ck["config"])
+    has_gp = "global_fc.weight" in ck["net"]
+    model = Net(*ck["config"], global_pool=has_gp)
     model.load_state_dict(ck["net"])
     model.checkpoint_step = ck.get("step")
     return model.to(device, memory_format=torch.channels_last).eval()
 
 
-def opening_bias():
-    """Symmetric log-prior. Distances are zero-based from the closest board edges."""
+def _opening_tables():
+    """Symmetric log-prior split into edge penalties and open-area corner/side bonuses."""
     edge = np.minimum(np.arange(19), np.arange(18, -1, -1))
     near = np.minimum.outer(edge, edge)
     far = np.maximum.outer(edge, edge)
-    bias = np.select([near == 0, near == 1, (near <= 3) & (far <= 3), near <= 3],
-                     [-6., -3., 3., 1.], default=0.)
-    return bias.astype(np.float32).ravel()
+    edge_pen = np.select([near == 0, near == 1], [-6., -3.], default=0.).astype(np.float32).ravel()
+    open_bonus = np.select(
+        [near <= 1, ((near == 3) & (far == 3)) | ((near == 2) & (far == 3)),
+         ((near == 2) & (far == 2)) | ((near <= 3) & (far == 4)), near <= 3],
+        [0., 3.5, 2.5, 1.2], default=0.,
+    ).astype(np.float32).ravel()
+    return edge_pen, open_bonus
 
 
 OPENING_PLIES = 32
-OPENING_BIAS = opening_bias()
+ANTI_ATTACH_PLIES = 20
+OPENING_EDGE_PENALTY, OPENING_OPEN_BONUS = _opening_tables()
+OPENING_BIAS = (OPENING_EDGE_PENALTY + OPENING_OPEN_BONUS).astype(np.float32)
+
+
+def _dynamic_opening_bias(ply, f):
+    """Match C++ mcts19.cpp: reward genuinely empty corners/sides and discourage early attachments."""
+    delta = np.zeros(P, dtype=np.float32)
+    if ply < OPENING_PLIES:
+        occ = ((f[0] != 0) | (f[1] != 0)).reshape(19, 19)
+        pad = np.pad(occ, 2, mode="constant", constant_values=False)
+        near_stone = np.zeros((19, 19), dtype=bool)
+        for dy in range(5):
+            for dx in range(5):
+                near_stone |= pad[dy:dy + 19, dx:dx + 19]
+        is_open = ~near_stone.ravel()
+        bias = OPENING_EDGE_PENALTY + np.where(is_open, OPENING_OPEN_BONUS, 0.0)
+        delta += (1.0 - ply / OPENING_PLIES) * bias
+    if ply < ANTI_ATTACH_PLIES:
+        enemy = (f[1] != 0).reshape(19, 19)
+        adj = np.zeros((19, 19), dtype=bool)
+        adj[1:, :] |= enemy[:-1, :]
+        adj[:-1, :] |= enemy[1:, :]
+        adj[:, 1:] |= enemy[:, :-1]
+        adj[:, :-1] |= enemy[:, 1:]
+        penalize = adj.ravel() & (f[7] == 0) & (f[8] == 0)
+        delta -= np.where(penalize, 2.5 * (1.0 - ply / ANTI_ATTACH_PLIES), 0.0)
+    return delta
 
 
 class Node:
@@ -227,11 +276,12 @@ class Node:
         allowed = np.append(mask, bool(can_pass))
         if b.passes and b.score()*b.turn > 0:
             allowed[:P] = False
-        # Same prior for both colors and all opponents. Never force a move.
+        # Same dynamic opening prior for both colors and all opponents. Never force a move.
         if b.ply < OPENING_PLIES:
-            logits[:P] += (1 - b.ply / OPENING_PLIES) * OPENING_BIAS
+            logits[:P] += _dynamic_opening_bias(b.ply, f)
         if guide:
-            logits[:P] += guide*(3.5*f[7]+1.8*f[8]+.65*f[10])
+            mid = 0.0 if b.ply < 16 else ((b.ply - 16) / 16.0 if b.ply < 32 else 1.0)
+            logits[:P] += guide*(3.5*f[7]+1.8*f[8]+.65*mid*f[10])
         logits = logits.astype(np.float32, copy=True)
         logits[~allowed] = -np.inf
         raw = np.exp(logits - logits.max())
