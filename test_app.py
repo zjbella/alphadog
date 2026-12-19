@@ -1,12 +1,15 @@
 """In-process HTTP tests. Use a temporary network so a fresh clone needs no trained weights."""
 import io
 import json
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from server import Handler
+from export19 import export
+from server import Handler, ROOT
 from web19 import NeuralGame
 from az19 import Net, P
 from learn19 import save
@@ -58,6 +61,15 @@ class AppTests(unittest.TestCase):
         self.assertEqual(result["board"][result["moves"][1]], "W")
         _, replay = self.request(dict(moves=result["moves"]))
         self.assertEqual(json.loads(replay)["board"], result["board"])
+
+    @unittest.skipUnless(shutil.which("node"), "离线棋盘测试需要 Node.js 18+")
+    def test_offline_board(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "latest.pt"
+            page = Path(tmp) / "board.html"
+            save(source, Net(8, 1), stage="stage2", step=1)
+            export(source, page)
+            subprocess.run(["node", ROOT / "offline/check.js", page], check=True, timeout=30)
 
     def test_invalid(self):
         for moves in ([1, 1], [-1], [P+1], [P, P, 40], [True]):

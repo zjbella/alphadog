@@ -24,6 +24,17 @@ def score_head(channels):
                                torch.nn.Linear(channels, 32), torch.nn.ReLU(), torch.nn.Linear(32, 1))
 
 
+def outcome_weights(data):
+    """Reduce color shortcuts in value learning, keeping both sides of a game together."""
+    black_won = np.fromiter(((x[4, 0, 0] > 0) == (z > 0) for x, _, z, _ in data),
+                            dtype=bool, count=len(data))
+    counts = np.bincount(black_won, minlength=2)
+    # Square-root correction, capped at 2:1 to limit the effect of a rare upset.
+    weights = np.sqrt(counts.max() / counts.clip(min=1)).clip(max=2)
+    sample = weights[black_won.astype(int)]
+    return (sample / sample.mean()).astype(np.float32)
+
+
 def optimize(net, opt, data, args, rng, scorer=None):
     net.train()
     if scorer is not None:
@@ -35,6 +46,7 @@ def optimize(net, opt, data, args, rng, scorer=None):
     losses = []
     if scorer is not None:
         # Exactly one pass over every move from both sides, with a fixed update budget.
+        value_weights = torch.as_tensor(outcome_weights(data), device=device)
         groups = epoch_groups(len(data), args.updates, rng)
     else:
         groups = rng.integers(len(data), size=(args.updates, args.batch))
@@ -42,7 +54,8 @@ def optimize(net, opt, data, args, rng, scorer=None):
         opt.zero_grad(set_to_none=True)
         metrics = torch.zeros(5, device=device)
         for offset in range(0, len(group), args.batch):
-            batch = [data[i] for i in group[offset:offset+args.batch]]
+            indices = group[offset:offset+args.batch]
+            batch = [data[i] for i in indices]
             x, pi, z, margin = [torch.as_tensor(np.stack(col), device=device, dtype=torch.float32)
                       for col in zip(*batch)]
             # Apply the same dihedral symmetry to input and move target, preserving pass.
@@ -63,7 +76,10 @@ def optimize(net, opt, data, args, rng, scorer=None):
                 margin_loss = F.smooth_l1_loss(pred, margin/100.)
                 mae = (pred.detach()*100.-margin).abs().mean()
             policy = -(pi*F.log_softmax(logits, dim=1)).sum(1).mean()
-            value = F.mse_loss(v, z)
+            squared_error = (v - z).square()
+            if scorer is not None:
+                squared_error = squared_error * value_weights[indices]
+            value = squared_error.mean()
             entropy = move_entropy(logits, x)
             weight = len(batch)/len(group)
             loss = policy+value-(args.entropy if scorer is not None else 0.)*entropy

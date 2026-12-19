@@ -88,14 +88,17 @@ function render(){
   $('pass').disabled=busy||state.over||turn!==human
   $('undo').disabled=busy||n<=human
   for(const key of ['reset','sims','side']) $(key).disabled=busy
-  $('mode').textContent=state.model==='latest'?'阶段二 · EMA 后训练':'阶段一 · 自对弈'
+  const stage=state.model==='latest'?'阶段二':'阶段一'
+  $('mode').textContent=state.step?stage+' · 第 '+state.step+' 轮':stage
 }
+// BEGIN TRANSPORT
 async function request(moves,sims=0){
   const response=await fetch('/play',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({moves,sims})})
   if(!response.ok) throw Error('请求失败，请重开一局。')
   return response.json()
 }
+// END TRANSPORT
 async function update(moves){
   if(busy)return
   busy=true
@@ -117,7 +120,7 @@ async function update(moves){
 }
 function play(i){return update([...state.moves,i])}
 $('pass').onclick=()=>play(passMove)
-$('reset').onclick=()=>{if(!busy){human=Number($('side').value);update([])}}
+$('reset').onclick=()=>{if(!busy){human=Number($('side').value);return update([])}}
 $('undo').onclick=()=>update(state.moves.slice(0,state.moves.length%2===human?-2:-1))
 $('pass').disabled=$('undo').disabled=$('reset').disabled=true
 update([])

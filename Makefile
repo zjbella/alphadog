@@ -6,9 +6,12 @@ rules19.so: rules19.cpp
 	$(CXX) $(CXXFLAGS) -fPIC -shared $< -o $@.tmp
 	mv $@.tmp $@
 
-.PHONY: test serve evaluate clean
+.PHONY: test serve evaluate clean offline
 test: rules19.so
 	$(PYTHON) -B -m unittest checks19 test_app
+
+offline: rules19.so
+	$(PYTHON) -B export19.py
 
 serve: rules19.so
 	$(PYTHON) -B server.py

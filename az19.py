@@ -90,7 +90,22 @@ def load_net(path, device):
     ck = torch.load(path, map_location="cpu", weights_only=True)
     model = Net(*ck["config"])
     model.load_state_dict(ck["net"])
+    model.checkpoint_step = ck.get("step")
     return model.to(device, memory_format=torch.channels_last).eval()
+
+
+def opening_bias():
+    """Symmetric log-prior. Distances are zero-based from the closest board edges."""
+    edge = np.minimum(np.arange(19), np.arange(18, -1, -1))
+    near = np.minimum.outer(edge, edge)
+    far = np.maximum.outer(edge, edge)
+    bias = np.select([near == 0, near == 1, (near <= 3) & (far <= 3), near <= 3],
+                     [-6., -3., 3., 1.], default=0.)
+    return bias.astype(np.float32).ravel()
+
+
+OPENING_PLIES = 32
+OPENING_BIAS = opening_bias()
 
 
 class Node:
@@ -109,6 +124,9 @@ class Node:
         allowed = np.append(mask, bool(can_pass))
         if b.passes and b.score()*b.turn > 0:
             allowed[:P] = False
+        # Same prior for both colors and all opponents. Never force a move.
+        if b.ply < OPENING_PLIES:
+            logits[:P] += (1 - b.ply / OPENING_PLIES) * OPENING_BIAS
         if guide:
             logits[:P] += guide*(3.5*f[7]+1.6*f[8]+.65*f[10])
         if noise:

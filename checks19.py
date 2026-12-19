@@ -9,7 +9,7 @@ import torch
 
 from az19 import Board, Net, Node, backup, search, best_action, P, LIMIT
 from learn19 import arguments, initialize, load, load_net, save, train
-from training.optimization import ema_step, epoch_groups, move_entropy, optimize, score_head
+from training.optimization import ema_step, epoch_groups, move_entropy, optimize, score_head, outcome_weights
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import choose_move, play
 from web19 import NeuralGame
@@ -66,6 +66,46 @@ class Rules(unittest.TestCase):
 
 
 class Neural(unittest.TestCase):
+    def test_evaluation_starts_empty_and_swaps_colors(self):
+        a, b = object(), object()
+        seen = []
+        def simulate(boards, actor, sims, rng, noise, guide, temperature):
+            self.assertFalse(noise)
+            seen.extend((actor, board.ply, sum(abs(x) for x in board.cells)) for board in boards)
+            counts = np.zeros(P + 1)
+            counts[P] = sims
+            return [(counts / sims, counts, counts, counts)] * len(boards)
+        with patch("training.selfplay.search", side_effect=simulate):
+            data, margins, capped = play(a, b, 2, 16, None, training=False)
+        self.assertEqual(seen, [(a, 0, 0), (b, 0, 0), (b, 1, 0), (a, 1, 0)])
+        np.testing.assert_array_equal(margins, [-7.5, 7.5])
+        self.assertEqual((data, capped), ([], 0))
+
+    def test_opening_prior_is_symmetric_and_expires(self):
+        for ply in (0, 1, 32):
+            board = Board.start()
+            board.ply = ply
+            node = Node(board)
+            node.expand(board.features(), np.zeros(P+1), 0., False, None, 0.)
+            prior = node.prior[:P].reshape(19, 19)
+            np.testing.assert_allclose(prior, np.rot90(prior))
+            self.assertTrue(np.all(prior > 0))
+            if ply < 32:
+                self.assertGreater(prior[3, 3], prior[0, 0])
+            else:
+                np.testing.assert_allclose(prior, 1/P)
+
+    def test_weighting_keeps_both_sides_and_caps_rare_outcomes(self):
+        def game(result):
+            return [(Board.start().features(), None, result, 5.5*result),
+                    (Board.start().child(P).features(), None, -result, -5.5*result)]
+        for sign in (1, -1):
+            weights = outcome_weights(game(sign) + 9*game(-sign))
+            self.assertAlmostEqual(float(weights.mean()), 1., places=6)
+            np.testing.assert_array_equal(weights[::2], weights[1::2])
+            self.assertAlmostEqual(weights[0]/weights[-1], 2.)
+            np.testing.assert_array_equal(outcome_weights(game(sign)), [1., 1.])
+
     def test_two_sided_labels(self):
         # Force two passes. Both sides of each game must appear, even on a loss.
         visits = np.zeros(P+1)

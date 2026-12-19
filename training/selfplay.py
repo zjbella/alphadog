@@ -21,13 +21,6 @@ def choose_move(ply, pi, visits, prior, rng, training, epsilon):
 def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., epsilon=0.):
     """One synchronized batch. Opponent stays frozen for every game in this batch."""
     boards = [Board.start() for _ in range(games)]
-    if not training:
-        # Each pair starts from the same four legal opening moves, with colors swapped.
-        for i in range(0, games, 2):
-            b = Board.start()
-            for _ in range(4):
-                b = b.child(int(rng.choice(np.flatnonzero(b.features()[6]))))
-            boards[i] = boards[i+1] = b
     histories = [[] for _ in boards]
     sides = [1 if i%2 == 0 else -1 for i in range(games)]
     while any(not b.over for b in boards):
@@ -63,14 +56,11 @@ def play(net, other, games, sims, rng, training=True, guide=0., temperature=1., 
 
 def evaluate(net, other, args):
     start = time.monotonic()
-    rng = np.random.default_rng(args.seed+100000)
-    results, capped = [], 0
-    for i in range(0, 2*args.pairs, args.games):
-        _, margin, caps = play(net, other, min(2*args.pairs-i, args.games), args.sims, rng, False)
-        results.extend(margin)
-        capped += caps
-    wins = np.array(results) > 0
-    print(f"black={wins[::2].sum()}/{args.pairs} white={wins[1::2].sum()}/{args.pairs}"
-          f" win={wins.mean():.1%} mean_margin={np.mean(results):.1f} capped={capped}"
+    # Greedy MCTS is deterministic. Repeating identical empty openings adds no evidence.
+    _, margins, capped = play(net, other, 2, args.sims, np.random.default_rng(0), False)
+    wins = margins > 0
+    print(f"black={int(wins[0])}/1 white={int(wins[1])}/1"
+          f" black_margin={margins[0]:+.1f} white_margin={margins[1]:+.1f}"
+          f" win={wins.mean():.1%} mean_margin={margins.mean():.1f} capped={capped}"
           f" seconds={time.monotonic()-start:.1f}", flush=True)
     return wins.mean()

@@ -25,11 +25,12 @@ class NeuralGame:
         visits = rate = 0
         if sims and not b.over:
             with self.lock:
-                pi, w, n, prior = search([b], self.model, sims, np.random.default_rng())[0]
+                _, w, n, prior = search([b], self.model, sims, np.random.default_rng())[0]
             a = best_action(n, prior)
             b = b.child(a)
             moves = moves+[a]
             visits, rate = int(n[a]), float((w[a]/n[a]+1)/2)
         legal = "0"*P if b.over else "".join(map(str, b.features()[6].flat))
         return dict(board="".join(".BW"[c] for c in b.cells), legal=legal, over=b.over,
-                    score=b.score(), moves=moves, visits=visits, rate=rate, model=self.name)
+                    score=b.score(), moves=moves, visits=visits, rate=rate, model=self.name,
+                    step=self.model.checkpoint_step)

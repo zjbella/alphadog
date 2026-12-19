@@ -38,3 +38,6 @@ htmlcov/
 .env
 .env.*
 !.env.example
+
+# Local single-file board with embedded model
+/alphadog.html

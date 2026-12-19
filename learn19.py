@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from az19 import Net, load_net
+from az19 import Net, OPENING_PLIES, load_net
 from training.optimization import ema_step, optimize, score_head
 from training.replay import pack_round, unpack_round, with_replay
 from training.selfplay import evaluate, play
@@ -22,14 +22,13 @@ def arguments(argv=None):
         base = name == "stage1"
         p.add_argument("--device", choices=["cpu", "cuda"], default="cuda" if torch.cuda.is_available() else "cpu")
         p.add_argument("--threads", type=int, default=2)
-        p.add_argument("--seed", type=int, default=73 if name == "eval" else 42)
-        p.add_argument("--games", type=int, default=32 if name == "eval" else 16)
         p.add_argument("--sims", type=int, default=8 if base else 16)
         if name == "eval":
-            p.add_argument("--pairs", type=int, default=16)
             p.add_argument("--model", type=Path, default=Path("stage2/latest.pt"))
             p.add_argument("--against", type=Path, default=Path("stage1/base.pt"))
             continue
+        p.add_argument("--seed", type=int, default=42)
+        p.add_argument("--games", type=int, default=16)
         p.add_argument("--out", type=Path, default=Path(name))
         p.add_argument("--resume", action="store_true")
         p.add_argument("--rounds", type=int, default=4 if base else 14)
@@ -50,7 +49,7 @@ def arguments(argv=None):
             p.add_argument("--score-lr", type=float, default=.003)
             p.add_argument("--replay-rounds", type=int, default=4)
     a = parser.parse_args(argv)
-    if a.games % 2 or a.seed < 0:
+    if a.stage != "eval" and (a.games % 2 or a.seed < 0):
         parser.error("games 必须为偶数，seed 不得为负")
     for key, value in vars(a).items():
         if type(value) in (int, float) and (not np.isfinite(value) or value < 0 or
@@ -79,7 +78,9 @@ def initialize(a, device):
         raise FileExistsError(f"{target} 已存在，请指定新目录或使用 --resume")
     schedule = {k: v for k, v in vars(a).items()
                 if k not in ("device", "out", "resume", "rounds", "threads", "base")}
+    schedule["opening_prior_plies"] = OPENING_PLIES
     if post:
+        schedule["value_weighting"] = "sqrt_outcome_cap2"
         if target.resolve() == a.base.resolve():
             raise ValueError("输出不能覆盖第一阶段模型")
         base = load(a.base)
@@ -148,7 +149,9 @@ def train(a, device):
             ema_step(ema, net, a.decay)
             packed = (packed+[pack_round(data)])[-a.replay_rounds:]
             extra = dict(ema=ema.state_dict(), score_head=scorer.state_dict(), replay=packed)
-            stats = (f" vs_ema={(margins > 0).mean():.1%} replay={len(mixed)-len(data)}"
+            black_wins = (margins[::2] > 0).sum() + (margins[1::2] < 0).sum()
+            stats = (f" black_wins={black_wins}/{a.games} vs_ema={(margins > 0).mean():.1%}"
+                     f" replay={len(mixed)-len(data)}"
                      f" pool_rounds={len(history)} score_loss={loss:.4f} score_mae={mae:.2f}")
         save(target, net, stage=a.stage, step=step, schedule=schedule,
              optimizer=opt.state_dict(), device=str(device), **extra)
@@ -162,7 +165,6 @@ def train(a, device):
 if __name__ == "__main__":
     args = arguments()
     torch.set_num_threads(args.threads)
-    torch.manual_seed(args.seed)
     device = torch.device(args.device)
     if device.type == "cuda":
         if not torch.cuda.is_available():
@@ -172,4 +174,5 @@ if __name__ == "__main__":
     if args.stage == "eval":
         evaluate(load_net(args.model, device), load_net(args.against, device), args)
     else:
+        torch.manual_seed(args.seed)
         train(args, device)
