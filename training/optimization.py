@@ -4,7 +4,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from az19 import P
+from az19 import P, ScoreHead
 from training.preference import pair_batch_loss
 
 
@@ -20,22 +20,6 @@ def move_entropy(logits, x):
 
 def epoch_groups(size, updates, rng):
     return np.array_split(rng.permutation(size), min(size, updates))
-
-
-class ScoreHead(nn.Module):
-    """Auxiliary margin head using both mean and max spatial pooling."""
-    def __init__(self, channels):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(2 * channels, 32),
-            nn.ReLU(),
-            nn.Linear(32, 1),
-        )
-
-    def forward(self, features):
-        mean_pool = features.mean(dim=(2, 3))
-        max_pool = features.amax(dim=(2, 3))
-        return self.net(torch.cat((mean_pool, max_pool), dim=1))
 
 
 def score_head(channels):

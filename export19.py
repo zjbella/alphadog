@@ -1,4 +1,4 @@
-"""Bundle one trained policy/value network and the board in an offline HTML file."""
+"""Bundle one trained policy/value/score network and the board in an offline HTML file."""
 import argparse
 import base64
 import json
@@ -8,6 +8,7 @@ import torch
 from torch.nn.utils.fusion import fuse_conv_bn_eval
 
 from az19 import (
+    ScoreHead, SCORE_WEIGHT, SCORE_SCALE,
     ANTI_ATTACH_PLIES, Net, OPENING_BIAS, OPENING_EDGE_PENALTY, OPENING_OPEN_BONUS, OPENING_PLIES,
 )
 
@@ -44,6 +45,11 @@ def weights(checkpoint):
         "hidden": layer(model.value[0]),
         "value": layer(model.value[2]),
     }
+    if "score_head" in checkpoint:
+        scorer = ScoreHead(checkpoint["config"][0])
+        scorer.load_state_dict(checkpoint["score_head"])
+        out.update(scoreHidden=layer(scorer.net[0]), scoreOut=layer(scorer.net[2]),
+                   scoreWeight=SCORE_WEIGHT, scoreScale=SCORE_SCALE)
     if has_gp:
         out["global_fc"] = layer(model.global_fc)
         out["policy_global"] = layer(model.policy_global)

@@ -200,12 +200,33 @@ class Residual(nn.Module):
         return torch.relu(x + self.body(x))
 
 
+class ScoreHead(nn.Module):
+    """Auxiliary margin head using both mean and max spatial pooling."""
+    def __init__(self, channels):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Linear(2 * channels, 32),
+            nn.ReLU(),
+            nn.Linear(32, 1),
+        )
+
+    def forward(self, features):
+        mean_pool = features.mean(dim=(2, 3))
+        max_pool = features.amax(dim=(2, 3))
+        return self.net(torch.cat((mean_pool, max_pool), dim=1))
+
+
+SCORE_WEIGHT = 0.2
+SCORE_SCALE = 30.0
+
+
 class Net(nn.Module):
     def __init__(self, channels=64, blocks=4, global_pool=True):
         super().__init__()
         c = channels
         self.config = (channels, blocks)
         self.use_global_pool = bool(global_pool)
+        self.scorer = None
         self.trunk = nn.Sequential(nn.Conv2d(PLANES, c, 3, padding=1, bias=False),
                                    nn.BatchNorm2d(c), nn.ReLU(), *[Residual(c) for _ in range(blocks)])
         if self.use_global_pool:
@@ -233,6 +254,10 @@ class Net(nn.Module):
             h_pol = h
         logits = torch.cat((self.policy(h_pol).flatten(1), self.skip(pooled)), 1)
         value = self.value(pooled).flatten()
+        if self.scorer is not None:
+            # Training targets already include komi and are expressed in hundreds of points.
+            margin = self.scorer(h).flatten() * 100
+            value = (1 - SCORE_WEIGHT) * value + SCORE_WEIGHT * torch.tanh(margin / SCORE_SCALE)
         if return_features:
             return logits, value, h
         return logits, value
@@ -243,6 +268,9 @@ def load_net(path, device):
     has_gp = "global_fc.weight" in ck["net"]
     model = Net(*ck["config"], global_pool=has_gp)
     model.load_state_dict(ck["net"])
+    if "score_head" in ck:
+        model.scorer = ScoreHead(ck["config"][0])
+        model.scorer.load_state_dict(ck["score_head"])
     model.checkpoint_step = ck.get("step")
     return model.to(device, memory_format=torch.channels_last).eval()
 

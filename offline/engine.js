@@ -1,4 +1,4 @@
-// Runs inside a dedicated worker. Only the policy and value network is exported.
+// Runs inside a dedicated worker.
 const P = 361, PASS = P
 const around = Array.from({length:P}, (_,i) => [
   i>=19 ? i-19 : -1, i<342 ? i+19 : -1,
@@ -197,7 +197,7 @@ function linear(x,layer,relu=false){
   }
   return y
 }
-function applyGlobal(h,fc){
+function pool(h){
   const C=h.length/P, g=new Float32Array(2*C)
   for(let c=0;c<C;c++){
     let sum=0, mx=-Infinity
@@ -210,6 +210,10 @@ function applyGlobal(h,fc){
     g[c]=sum/P
     g[C+c]=mx
   }
+  return g
+}
+function applyGlobal(h,fc,g=pool(h)){
+  const C=h.length/P
   const bias=linear(g,fc), out=new Float32Array(h.length)
   for(let c=0;c<C;c++){
     const b=bias[c], base=c*P
@@ -224,19 +228,20 @@ function infer(x){
     h=conv(conv(h,layer1),layer2,h)
     if(bi===0 && W.global_fc)h=applyGlobal(h,W.global_fc)
   }
-  const hPol=W.policy_global?applyGlobal(h,W.policy_global):h
+  const g=pool(h)
+  const hPol=W.policy_global?applyGlobal(h,W.policy_global,g):h
   const logits=new Float32Array(P+1).fill(W.policy[1][0])
-  const avg=new Float32Array(h.length/P)
+  const avg=g.subarray(0,h.length/P)
   for(let c=0;c<avg.length;c++){
-    let sum=0
-    for(let i=0;i<P;i++){
-      sum+=h[c*P+i]
-      logits[i]+=hPol[c*P+i]*W.policy[0][c]
-    }
-    avg[c]=sum/P
+    for(let i=0;i<P;i++)logits[i]+=hPol[c*P+i]*W.policy[0][c]
   }
   logits[P]=linear(avg,W.skip)[0]
-  return [logits,Math.tanh(linear(linear(avg,W.hidden,true),W.value)[0])]
+  let value=Math.tanh(linear(linear(avg,W.hidden,true),W.value)[0])
+  if(W.scoreOut){
+    const margin=100*linear(linear(g,W.scoreHidden,true),W.scoreOut)[0]
+    value=(1-W.scoreWeight)*value+W.scoreWeight*Math.tanh(margin/W.scoreScale)
+  }
+  return [logits,value]
 }
 
 function expand(b){
