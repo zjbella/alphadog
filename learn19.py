@@ -68,11 +68,16 @@ def arguments(argv=None):
             p.add_argument("--forks", type=int, default=0, help="每盘最多比较的局面数，0 表示禁用")
             p.add_argument("--rollouts", type=int, default=3, help="每个候选动作的配对续局次数")
             p.add_argument("--rank-weight", type=float, default=.08)
+            p.add_argument("--kl-weight", type=float, default=0.0,
+                           help="相对 base 参考策略的合法着点前向 KL 散度锚定权重，0 表示禁用")
+            p.add_argument("--value-lr-mult", type=float, default=1.0,
+                           help="价值头相对主干/策略头的学习率倍率（SFT 后训练推荐 4-5）")
     a = parser.parse_args(argv)
     if a.stage != "eval" and (a.games % 2 or a.seed < 0):
         parser.error("games 必须为偶数，seed 不得为负")
     zero_ok = ("seed", "guide", "epsilon", "decay", "entropy", "forks",
-               "fast_sims", "score_weight", "ownership_weight", "replay_ratio", "opening_seed_prob")
+               "fast_sims", "score_weight", "ownership_weight", "replay_ratio",
+               "opening_seed_prob", "kl_weight")
     for key, value in vars(a).items():
         if type(value) in (int, float) and (not np.isfinite(value) or value < 0 or
                 (value == 0 and key not in zero_ok)):
@@ -152,6 +157,7 @@ def initialize(a, device):
     scorer = score_head(config[0]).to(device)
     owner_head = ownership_head(config[0]).to(device)
     ema = None
+    ref_net = None
     if post:
         if ck is None:
             net.load_state_dict(base["net"])
@@ -166,10 +172,25 @@ def initialize(a, device):
                 except RuntimeError:
                     pass
         ema = copy.deepcopy(net).eval().requires_grad_(False)
-    opt = torch.optim.AdamW([
-        dict(params=net.parameters(), lr=a.lr),
-        dict(params=list(scorer.parameters()) + list(owner_head.parameters()), lr=a.score_lr),
-    ], weight_decay=1e-4)
+        if a.kl_weight > 0.0:
+            ref_net = Net(*config, global_pool=has_gp).to(device, memory_format=torch.channels_last)
+            ref_net.load_state_dict(base["net"])
+            ref_net.eval().requires_grad_(False)
+    if post and a.value_lr_mult != 1.0:
+        val_ids = {id(p) for p in net.value.parameters()}
+        trunk_params = [p for p in net.parameters() if id(p) not in val_ids]
+        val_params = list(net.value.parameters())
+        param_groups = [
+            dict(params=trunk_params, lr=a.lr),
+            dict(params=val_params, lr=a.lr * a.value_lr_mult),
+            dict(params=list(scorer.parameters()) + list(owner_head.parameters()), lr=a.score_lr),
+        ]
+    else:
+        param_groups = [
+            dict(params=net.parameters(), lr=a.lr),
+            dict(params=list(scorer.parameters()) + list(owner_head.parameters()), lr=a.score_lr),
+        ]
+    opt = torch.optim.AdamW(param_groups, weight_decay=1e-4)
     if ck is not None:
         net.load_state_dict(ck["net"])
         opt.load_state_dict(ck["optimizer"])
@@ -179,11 +200,11 @@ def initialize(a, device):
             owner_head.load_state_dict(ck["ownership_head"])
         if post:
             ema.load_state_dict(ck["ema"])
-    return target, schedule, net, opt, ema, scorer, owner_head, ck
+    return target, schedule, net, opt, ema, scorer, owner_head, ck, ref_net
 
 
 def train(a, device):
-    target, schedule, net, opt, ema, scorer, owner_head, ck = initialize(a, device)
+    target, schedule, net, opt, ema, scorer, owner_head, ck, ref_net = initialize(a, device)
     start = ck["step"] if ck else 0
     packed = ck.get("replay", []) if ck else []
     history = [unpack_round(blob) for blob in packed]
@@ -204,6 +225,8 @@ def train(a, device):
         begin = time.monotonic()
         lr, step_guide, step_entropy = step_schedule(step, a, post)
         opt.param_groups[0]["lr"] = lr
+        if post and a.value_lr_mult != 1.0:
+            opt.param_groups[1]["lr"] = lr * a.value_lr_mult
         rng = np.random.default_rng(a.seed + step + (1000000 if post else 0))
         exploration = dict(
             guide=step_guide, fast_sims=a.fast_sims, full_prob=a.full_prob,
@@ -225,9 +248,10 @@ def train(a, device):
         if forks:
             rollout_rng = np.random.default_rng(a.seed + step + 3000000)
             pairs = compare(forks, ema, a.rollouts, rollout_rng)
-        p, v, h, loss, mae, rank, own = optimize(
+        p, v, h, loss, mae, rank, own, kl = optimize(
             net, opt, mixed, a, rng, scorer, pairs, pair_rng,
             owner_head=owner_head, freeze_bn=post, entropy_weight=step_entropy,
+            ref_net=ref_net, kl_weight=getattr(a, "kl_weight", 0.0),
         )
         if a.replay_rounds > 1:
             packed = (packed + [pack_round(data)])[-a.replay_rounds:]
@@ -244,6 +268,8 @@ def train(a, device):
             stats += (f" vs_ema={(margins > 0).mean():.1%}"
                       f" forks={len(forks)} continuations={2*len(forks)*a.rollouts}"
                       f" pairs={len(pairs)} rank={rank:.4f}")
+            if a.kl_weight > 0.0:
+                stats += f" kl={kl:.4f}"
         save(target, net, stage=a.stage, step=step, schedule=schedule,
              optimizer=opt.state_dict(), device=str(device), **extra)
         log(f"step={step}/{a.rounds} samples={len(data)} black={black} white={len(data)-black}"

@@ -59,7 +59,8 @@ def outcome_weights(data):
 
 
 def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
-             owner_head=None, freeze_bn=None, entropy_weight=None):
+             owner_head=None, freeze_bn=None, entropy_weight=None,
+             ref_net=None, kl_weight=0.0):
     net.train()
     if freeze_bn is None:
         freeze_bn = scorer is not None
@@ -75,6 +76,7 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
     score_w = getattr(args, "score_weight", 0.0)
     own_w = getattr(args, "ownership_weight", 0.0)
     rank_w = getattr(args, "rank_weight", 0.0)
+    kl_w = float(kl_weight) if (ref_net is not None and kl_weight) else 0.0
 
     value_weights = torch.as_tensor(outcome_weights(data), device=device)
     black_won_n = sum(1 for row in data if (row[0][4, 0, 0] > 0) == (row[2] > 0))
@@ -103,7 +105,7 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
     losses = []
     for update, group in enumerate(groups):
         opt.zero_grad(set_to_none=True)
-        metrics = torch.zeros(7, device=device)
+        metrics = torch.zeros(8, device=device)
         group_p_sum = float(p_weights_all[group].sum())
         for offset in range(0, len(group), args.batch):
             indices = group[offset:offset+args.batch]
@@ -163,6 +165,19 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
             weight = len(batch) / len(group)
 
             loss = policy_term + weight * (value_scale * value - ent_w * entropy)
+            kl_loss = logits.new_zeros(())
+            if kl_w > 0.0:
+                with torch.inference_mode():
+                    ref_logits, _ = ref_net(x)
+                legal_all = torch.cat(
+                    (x[:, 6].flatten(1) > 0, torch.ones((len(x), 1), device=device, dtype=torch.bool)),
+                    dim=1,
+                )
+                ref_masked = ref_logits.float().masked_fill(~legal_all, -1e9)
+                cur_masked = logits.float().masked_fill(~legal_all, -1e9)
+                ref_probs = F.softmax(ref_masked, dim=1)
+                kl_loss = F.kl_div(F.log_softmax(cur_masked, dim=1), ref_probs, reduction="batchmean")
+                loss = loss + weight * kl_w * kl_loss
             if scorer is not None:
                 loss = loss + weight * score_w * margin_loss
             if owner_head is not None and owner is not None:
@@ -175,6 +190,7 @@ def optimize(net, opt, data, args, rng, scorer=None, pairs=(), pair_rng=None,
             metrics[3] += margin_loss.detach() * weight
             metrics[4] += mae * weight
             metrics[6] += own_loss.detach() * weight
+            metrics[7] += kl_loss.detach() * weight
 
         if pair_batches is not None and len(pair_batches[update]):
             rank = pair_batch_loss(net, pair_batches[update], pair_rng)
