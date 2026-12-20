@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="488" viewBox="0 0 900 488"
+     role="img" aria-labelledby="title description" lang="zh-CN" xml:lang="zh-CN">
+  <title id="title">AlphaDog 三层系统架构</title>
+  <desc id="description">顶层负责多尺寸课程学习自对弈调度和换色评测。课程依次为 9×9（20 轮）、13×13（14 轮）、19×19 BN 预热（6 轮）、19×19 EMA 精训（30 轮）。顶层与中层交换批量叶节点特征及策略与价值前向输出。中层由 C++ 冷热分离线性节点池 MCTS 和确定性征子求解器构成，使用 PUCT、不对称 FPU、树根复用、数学无损早停、训练期引导与推理期去偏置。中层通过零 BFS 增量落子、合法掩码与特征提取连接底层。底层采用动态尺寸 384-bit 位图规则与环形链表增量棋块引擎，支持 9、13、19 路棋盘，提供位图膨胀数子与归属、精确 2 气逃吃判定和 11 平面输入特征。</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 8 8" markerWidth="8" markerHeight="8"
+            refX="7" refY="4" orient="auto" markerUnits="userSpaceOnUse">
+      <path d="M0 0 L8 4 L0 8 Z" fill="#527495"/>
+    </marker>
+  </defs>
+
+  <rect width="900" height="488" rx="16" fill="#f8fafc"/>
+
+  <g font-family="PingFang SC, Microsoft YaHei, Noto Sans CJK SC, Noto Sans SC, sans-serif">
+    <g>
+      <rect x="18" y="18" width="864" height="130" rx="12" fill="#edf5ff" stroke="#afcae6"/>
+      <rect x="36" y="37" width="68" height="34" rx="7" fill="#d8e9fb"/>
+      <text x="70" y="60" fill="#204f7a" font-size="16" font-weight="600" text-anchor="middle">顶层</text>
+      <text x="124" y="62" fill="#152d46" font-size="24" font-weight="600">多尺寸课程学习自对弈调度 / 换色评测</text>
+
+      <g fill="#fff" stroke="#c2d6eb">
+        <rect x="124" y="83" width="116" height="42" rx="7"/>
+        <rect x="266" y="83" width="126" height="42" rx="7"/>
+        <rect x="418" y="83" width="188" height="42" rx="7"/>
+        <rect x="632" y="83" width="208" height="42" rx="7"/>
+      </g>
+      <g fill="none" stroke="#527495" stroke-width="1.6" marker-end="url(#arrow)">
+        <path d="M245 104 H260"/>
+        <path d="M397 104 H412"/>
+        <path d="M611 104 H626"/>
+      </g>
+      <g fill="#284d72" font-size="16" font-weight="600" text-anchor="middle">
+        <text x="182" y="110">9×9 (20 轮)</text>
+        <text x="329" y="110">13×13 (14 轮)</text>
+        <text x="512" y="110">19×19 BN 预热 (6 轮)</text>
+        <text x="736" y="110">19×19 EMA 精训 (30 轮)</text>
+      </g>
+    </g>
+
+    <path d="M70 148 V205" fill="none" stroke="#527495" stroke-width="1.7" marker-end="url(#arrow)"/>
+    <text x="91" y="185" fill="#435e79" font-size="17">批量叶节点特征 / 策略与价值前向输出</text>
+
+    <g>
+      <rect x="18" y="210" width="864" height="99" rx="12" fill="#fff" stroke="#cbd8e6"/>
+      <rect x="36" y="230" width="68" height="34" rx="7" fill="#e8f0f8"/>
+      <text x="70" y="253" fill="#204f7a" font-size="16" font-weight="600" text-anchor="middle">中层</text>
+      <text x="124" y="255" fill="#152d46" font-size="24" font-weight="600">C++ 冷热分离线性节点池 MCTS + 确定性征子求解器</text>
+      <text x="124" y="285" fill="#435e79" font-size="18">PUCT &amp; 不对称 FPU · 树根复用 · 数学无损早停 · 训练期引导 / 推理期去偏置</text>
+    </g>
+
+    <path d="M70 309 V366" fill="none" stroke="#527495" stroke-width="1.7" marker-end="url(#arrow)"/>
+    <text x="91" y="346" fill="#435e79" font-size="17">零 BFS 增量落子 / 合法掩码 / 特征提取</text>
+
+    <g>
+      <rect x="18" y="371" width="864" height="99" rx="12" fill="#fff" stroke="#cbd8e6"/>
+      <rect x="36" y="391" width="68" height="34" rx="7" fill="#e8f0f8"/>
+      <text x="70" y="414" fill="#204f7a" font-size="16" font-weight="600" text-anchor="middle">底层</text>
+      <text x="124" y="416" fill="#152d46" font-size="24" font-weight="600">动态尺寸 384-bit 位图规则与环形链表增量棋块引擎</text>
+      <text x="124" y="446" fill="#435e79" font-size="18">S ∈ {9, 13, 19} · 位图膨胀数子与归属 · 精确 2 气逃吃判定 · 11 平面输入特征</text>
+    </g>
+  </g>
+</svg>
